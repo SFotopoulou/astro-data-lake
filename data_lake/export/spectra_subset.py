@@ -2,9 +2,10 @@
 spectra_subset – extract a curated subset of spectra into Zarr, Parquet, HDF5, or FITS.
 
 This module exposes ``dl-extract-spectra-subset``: given an already-ingested
-survey in the data lake and a list of source IDs (a.k.a. TARGETIDs for DESI),
-it writes only the requested spectra.  Useful when you want to materialise a
-curated training set or a science sample without copying the full lake.
+survey in the data lake and a list of source IDs (or a catalog ``--where`` /
+``--limit`` predicate), it writes only the requested spectra.  Useful when you
+want to materialise a curated training set or a science sample without copying
+the full lake.
 
 Source-ID list formats supported (auto-detected via
 ``astropy.table.Table.read`` + a Parquet/CSV fallback):
@@ -12,16 +13,18 @@ Source-ID list formats supported (auto-detected via
 * FITS table (e.g. ``zall-pix-iron.fits``)
 * CSV / TSV
 * Parquet
-* Plain text (one integer per line)
+* Plain text (one integer per line; single-column ``--target-id-col`` only)
 
 Example
 -------
 ::
 
+    # DESI DR1: --target-id-col must match ingest --link-id-col
+    # (default composite TARGETID,SURVEY,PROGRAM; not TARGETID alone).
     dl-extract-spectra-subset \\
-        --survey desi_dr1 \\
+        --survey DESI_DR1 \\
         --target-list zall-pix-iron-qso.fits \\
-        --target-id-col TARGETID \\
+        --target-id-col TARGETID,SURVEY,PROGRAM \\
         --format zarr \\
         --output /scratch/qso_subset.zarr
 

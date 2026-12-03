@@ -158,8 +158,7 @@ def preview_sources(
     survey_name:
         Survey name under ``catalogs/``, ``spectra/``, or ``cutouts/``.
     modality:
-        ``"catalog"``, ``"spectra"`` (alias ``"spectrum"``), or ``"cutouts"``
-        (alias ``"cutout"``).
+        ``"catalog"``, ``"spectra"``, or ``"cutout"`` (no other aliases).
     n:
         Maximum number of rows to return (must be ``>= 1``).
     columns:

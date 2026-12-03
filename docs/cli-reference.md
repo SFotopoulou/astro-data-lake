@@ -2,7 +2,7 @@
 
 Every `dl-*` command in one table. Pass `--help` to any command for full flag docs.
 
-The HEALPix order flag is `--healpix-order`. The older `--healpix-order` still works as a hidden alias.
+The HEALPix order flag is `--healpix-order`. The old `--norder` alias was removed in 0.10.0.
 
 All commands that read from or write to a lake honour `--config PATH` (or `$DATA_LAKE_CONFIG`) to supply the lake root and defaults without repeating flags. Free-form DuckDB predicates (`--where`, `--where-joined`) are trusted-operator input; see [security.md](security.md).
 
@@ -99,10 +99,10 @@ All commands that read from or write to a lake honour `--config PATH` (or `$DATA
 
 | Command | Purpose |
 |---------|---------|
-| `dl-export-ds9-region` | DS9 region file: source circles and/or survey footprint polygons (`--mode`, `--where`, `--from-area`, …) ([docs](discovery/regions-and-areas.md#export-as-ds9-region)) |
-| `dl-samp-send-catalog` | Load a lake catalog subset (or `--input` table) into TOPCAT via SAMP ([docs](export-and-sharing.md#send-to-topcat-via-samp)) |
 | `dl-plot-source` | Two-panel SED + 1D spectrum figure for one source (`--id`, `--product`, `--spectra-survey`, `-o`); requires `--extra viz` ([docs](plotting.md)) |
 | `dl-plot-spectrum` | 1D spectrum only for one source (`SURVEY --id`, `-o`); requires `--extra viz` ([docs](plotting.md)) |
+
+Also under **Export and extract**: `dl-export-ds9-region`, `dl-samp-send-catalog`.
 
 **Agents (MCP)**
 

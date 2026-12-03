@@ -14,11 +14,12 @@ Example
     dl-generate-cutout-fits targets.parquet /data/cutout_fits \\
         --images-file bands.txt \\
         --size 64 \\
-        --id-col TARGETID --ra-col TARGET_RA --dec-col TARGET_DEC \\
-        --id-hdu-key TARGETID --ra-hdu-key TARGET_RA --dec-hdu-key TARGET_DEC
+        --id-col TARGETID,SURVEY,PROGRAM --ra-col TARGET_RA --dec-col TARGET_DEC \\
+        --id-hdu-key SOURCE_ID --ra-hdu-key TARGET_RA --dec-hdu-key TARGET_DEC
 
-    dl-ingest-cutouts-from-list cutout_paths.txt --survey desi_dr1 \\
-        --link-id-col TARGETID --ra-col TARGET_RA --dec-col TARGET_DEC \\
+    # Ingest with SOURCE_ID (hashed composite), matching catalog --link-id-col
+    dl-ingest-cutouts-from-list cutout_paths.txt --survey DESI_DR1 \\
+        --link-id-col SOURCE_ID --ra-col TARGET_RA --dec-col TARGET_DEC \\
         --band-names r,i,z
 """
 

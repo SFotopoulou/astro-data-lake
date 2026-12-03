@@ -17,13 +17,15 @@ the same `TARGETID` as the catalog). Ingest the catalog first, then the cutouts 
 same survey name and ID column:
 
 ```bash
-# 1. Catalog already ingested with native IDs
-dl-ingest-catalog zall-pix-iron.fits --survey desi_dr1 \
-  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID --streaming
+# 1. Catalog already ingested (DESI DR1: composite link key; --survey is case-sensitive)
+dl-ingest-catalog zall-pix-iron.fits --survey DESI_DR1 \
+  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM --streaming
 
-# 2. One cutout FITS per object (paths in cutout_files.txt)
-dl-ingest-cutouts-from-list cutout_files.txt --survey desi_dr1 \
-  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID \
+# 2. One cutout FITS per object (paths in cutout_files.txt).
+# Stamp headers must carry the same link keywords, or SOURCE_ID from
+# dl-generate-cutout-fits (see below). Pass TARGETID alone only for the legacy path.
+dl-ingest-cutouts-from-list cutout_files.txt --survey DESI_DR1 \
+  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
   --on-duplicate skip
 ```
 
@@ -100,7 +102,9 @@ hdu.writeto("cutout_9876543210123456.fits", overwrite=True)
 Ingest it:
 
 ```bash
-dl-ingest-cutouts cutout_9876543210123456.fits --survey desi_dr1 \
+# Minimal single-keyword demo (legacy TARGETID-only). For DESI DR1 production,
+# match the catalog with TARGETID,SURVEY,PROGRAM or ingest SOURCE_ID stamps.
+dl-ingest-cutouts cutout_9876543210123456.fits --survey DESI_DR1 \
   --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID
 ```
 
@@ -121,7 +125,7 @@ dl-generate-cutout-fits targets.parquet /data/stamps \
   --band-names r,i,z
 
 find /data/stamps -name 'cutout_*.fits' | sort > cutout_files.txt
-dl-ingest-cutouts-from-list cutout_files.txt --survey desi_dr1 \
+dl-ingest-cutouts-from-list cutout_files.txt --survey DESI_DR1 \
   --link-id-col SOURCE_ID \
   --ra-col TARGET_RA --dec-col TARGET_DEC \
   --band-names r,i,z

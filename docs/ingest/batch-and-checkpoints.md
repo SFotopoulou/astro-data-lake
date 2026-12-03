@@ -30,12 +30,13 @@ dl-ingest-catalog-from-list cat_files.txt --survey my_survey \
 
 # Cutouts: one stamp FITS per object
 find /data/cutouts -name '*.fits' > cutout_files.txt
-dl-ingest-cutouts-from-list cutout_files.txt --survey desi_dr1 \
-  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID \
+# DESI DR1: same composite link key as catalog/spectra (stamp headers must match)
+dl-ingest-cutouts-from-list cutout_files.txt --survey DESI_DR1 \
+  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
   --band-names r,i,z --on-duplicate skip
 
-# DESI coadd spectra (parallel DESI batch command)
-dl-ingest-spectra-batch-desi-coadds --survey desi_dr1 --file-list coadds.txt --n-workers 16 \
+# DESI coadd spectra (link-id defaults to TARGETID,SURVEY,PROGRAM)
+dl-ingest-spectra-batch-desi-coadds --survey DESI_DR1 --file-list coadds.txt --n-workers 16 \
   --on-duplicate skip
 
 # Generic / SDSS spectra

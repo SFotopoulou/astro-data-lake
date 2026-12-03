@@ -22,9 +22,9 @@ to force it.
 # DESI coadds: object ID defaults to TARGETID|SURVEY|PROGRAM
 # (fibermap TARGETID + PRIMARY SURVEY/PROGRAM, whitespace stripped).
 # Catalog must use the same --link-id-col. Legacy native TARGETID: pass it explicitly.
-dl-ingest-spectra coadd-1-b0-0000p005-thru20210801.fits --survey desi_dr1
-# Catalog side (match spectrum composite):
-# dl-ingest-catalog zall-pix-iron.fits --survey desi_dr1 \
+dl-ingest-spectra coadd-1-b0-0000p005-thru20210801.fits --survey DESI_DR1
+# Catalog side (match spectrum composite; --survey is case-sensitive):
+# dl-ingest-catalog zall-pix-iron.fits --survey DESI_DR1 \
 #   --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM --streaming
 
 # With resolution matrix (needed for redshift fitting / SPS / kinematic measurements)
@@ -664,7 +664,7 @@ cross-process locks for shard writes.
 ```bash
 # By directory + glob
 dl-ingest-spectra-batch-desi-coadds \
-    --survey desi_dr1 \
+    --survey DESI_DR1 \
     --coadd-root /data/desi/coadds \
     --coadd-glob 'coadd-*.fits' \
     --n-workers 16
@@ -672,7 +672,7 @@ dl-ingest-spectra-batch-desi-coadds \
 # Or by explicit file list (one path per line)
 ls /data/desi/coadds/coadd-*.fits > coadds.txt
 dl-ingest-spectra-batch-desi-coadds \
-    --survey desi_dr1 \
+    --survey DESI_DR1 \
     --file-list coadds.txt \
     --n-workers 16 \
     --link-id-col TARGETID,SURVEY,PROGRAM

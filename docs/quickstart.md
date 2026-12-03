@@ -99,7 +99,7 @@ You can have multiple deployments (`prod`, `staging`, `personal`) and switch bet
 | Flag | Purpose |
 |------|---------|
 | `--survey` | Short name used for all lake paths (`catalogs/<SURVEY>/`) — case-sensitive |
-| `--link-id-col` | Source integer ID column to use as `_source_id` (e.g. `TARGETID`, `SOURCE_ID`) |
+| `--link-id-col` | Object ID column, or comma-separated composite (e.g. `SPECOBJID`, or DESI `TARGETID,SURVEY,PROGRAM`) |
 | `--ra-col` | Right ascension column name (default `ra`) |
 | `--dec-col` | Declination column name (default `dec`) |
 
@@ -111,7 +111,7 @@ dl-ingest-catalog survey.fits \
   --dec-col DEC
 ```
 
-The `--link-id-col` value becomes the stable `_source_id` that links catalog rows to spectra and cutout tiles. Pick the column that is already used as a unique integer identifier in your survey (e.g. SDSS `SPECOBJID`, DESI `TARGETID`).
+`--link-id-col` defines the stable `_source_id` that links catalog rows to spectra and cutout tiles. A single integer column is copied as `_source_id` (e.g. SDSS `SPECOBJID`). A comma-separated composite (e.g. DESI `TARGETID,SURVEY,PROGRAM`) is hashed to `_source_id`; use the same spec on spectrum and cutout ingest. See [Spectrum ingest](ingest/spectra.md) for DESI defaults.
 
 For many input files, pick the command from how the files are laid out on disk: files covering about one lake tile each use `dl-ingest-catalog-batch`, while bricks, RA/Dec patches or unsorted files use `dl-ingest-from-shard`. See [Choosing a catalog ingest command](ingest/catalog.md#choosing-a-catalog-ingest-command) and [ingest/batch-and-checkpoints.md](ingest/batch-and-checkpoints.md).
 

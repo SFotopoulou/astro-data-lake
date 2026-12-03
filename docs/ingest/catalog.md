@@ -25,6 +25,7 @@ dl-ingest-catalog survey_catalog.fits /data/lake --survey des_dr2 \
 ```
 
 Flags given on the command line (`--healpix-order` and so on) override config defaults.
+`--survey` is case-sensitive: it is the directory name under `catalogs/`.
 
 Supported inputs, chosen by file suffix:
 
@@ -66,8 +67,10 @@ For large FITS catalogs (the CLI help suggests above about 50 million rows), add
 one tile at a time:
 
 ```bash
-dl-ingest-catalog zall-pix-iron.fits --survey desi_dr1 \
-    --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID \
+# --survey is case-sensitive (path segment under catalogs/). DESI DR1: match
+# spectrum ingest with composite TARGETID,SURVEY,PROGRAM (not TARGETID alone).
+dl-ingest-catalog zall-pix-iron.fits --survey DESI_DR1 \
+    --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
     --streaming
 ```
 
@@ -86,8 +89,8 @@ typed, queryable columnar layout with per-column statistics. To shrink it on re-
 
 ```bash
 # Smaller tiles: ZSTD-9, no statistics or dictionary encoding, narrow strings per tile
-dl-ingest-catalog zall-pix-iron.fits --survey desi_dr1 \
-  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID \
+dl-ingest-catalog zall-pix-iron.fits --survey DESI_DR1 \
+  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
   --streaming --tile-mode overwrite --compact
 
 # Largest win: keep only the columns you query or join on
@@ -111,8 +114,8 @@ than a default ingest. Sky, ID, HEALPix and index columns are always kept.
 To build one survey from several files, use `append`:
 
 ```bash
-dl-ingest-catalog-from-list desi_files.txt --survey desi_dr1 \
-  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID \
+dl-ingest-catalog-from-list desi_files.txt --survey DESI_DR1 \
+  --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
   --streaming --tile-mode append
 ```
 
