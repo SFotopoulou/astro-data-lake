@@ -1697,6 +1697,132 @@ def _read_zcosmos_spectrum(
     )], wcs_attrs
 
 
+def _is_legac_phase3_table_hdu(hdu: fits.hdu.base.ExtensionHDU | fits.PrimaryHDU) -> bool:
+    """True when an HDU is an ESO Phase-3 / LEGA-C spectral vector table."""
+    if not isinstance(hdu, fits.BinTableHDU) or hdu.data is None or len(hdu.data) == 0:
+        return False
+    cols = {c.upper() for c in hdu.columns.names}
+    return {"WAVE", "FLUX", "ERR"}.issubset(cols)
+
+
+def _find_legac_table_hdu(hdul: fits.HDUList) -> tuple[int, fits.BinTableHDU]:
+    """Return the LEGA-C / Phase-3 spectral table HDU (prefer ``PHASE3SPECTRA``)."""
+    named: tuple[int, fits.BinTableHDU] | None = None
+    first: tuple[int, fits.BinTableHDU] | None = None
+    for i, hdu in enumerate(hdul):
+        if not isinstance(hdu, fits.BinTableHDU) or not _is_legac_phase3_table_hdu(hdu):
+            continue
+        hit: tuple[int, fits.BinTableHDU] = (i, hdu)
+        if first is None:
+            first = hit
+        if (hdu.name or "").strip().upper() == "PHASE3SPECTRA":
+            named = hit
+            break
+    if named is not None:
+        return named
+    if first is not None:
+        return first
+    summary = _summarize_fits_hdus(hdul)
+    raise ValueError(
+        "LEGA-C / ESO Phase-3 spectral table not found (expected BinTable with "
+        f"columns WAVE/FLUX/ERR, preferably EXTNAME=PHASE3SPECTRA). Found: {summary}"
+    )
+
+
+def _is_legac_hdul(hdul: fits.HDUList, path: Path) -> bool:
+    """Return True if this file looks like a LEGA-C Phase-3 1-D spectrum."""
+    if not path.name.lower().startswith("legac"):
+        return False
+    try:
+        _find_legac_table_hdu(hdul)
+    except ValueError:
+        return False
+    return True
+
+
+def _read_legac_spectrum(
+    hdul: fits.HDUList,
+    source_path: Path,
+) -> tuple[list[SpectrumRecord], dict]:
+    """
+    Read a LEGA-C ESO Phase-3 1-D spectrum.
+
+    Expects a binary table (typically ``PHASE3SPECTRA``) with vector columns
+    ``WAVE``, ``FLUX``, ``ERR``, and optional ``QUAL``.  Link ID is the full
+    filename hash; sky comes from PRIMARY ``RA`` / ``DEC``.
+    """
+    from data_lake.ingest.fits_to_parquet import normalize_object_id
+
+    source_id = normalize_object_id(source_path.name)
+    _, shdu = _find_legac_table_hdu(hdul)
+    row = shdu.data[0]
+
+    wavelength = np.asarray(row["WAVE"], dtype=np.float64).reshape(-1)
+    flux = np.asarray(row["FLUX"], dtype=np.float32).reshape(-1)
+    err = np.asarray(row["ERR"], dtype=np.float64).reshape(-1)
+    cols = {c.upper() for c in shdu.columns.names}
+    if "QUAL" in cols:
+        qual = np.asarray(row["QUAL"]).reshape(-1)
+        if qual.shape != flux.shape:
+            raise ValueError(
+                f"LEGA-C QUAL length {qual.shape} != flux {flux.shape}"
+            )
+        # ESO Phase-3: QUAL == 0 is good; non-zero is flagged.
+        qual_bad = qual != 0
+    else:
+        qual_bad = np.zeros(flux.shape, dtype=bool)
+
+    if not (wavelength.shape == flux.shape == err.shape):
+        raise ValueError(
+            "LEGA-C array lengths mismatch: "
+            f"wave={wavelength.shape} flux={flux.shape} err={err.shape}"
+        )
+    n_pix = int(flux.size)
+    finite_wave_flux = np.isfinite(wavelength) & np.isfinite(flux)
+    valid_err = np.isfinite(err) & (err > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ivar = np.where(valid_err, 1.0 / (err * err), 0.0).astype(np.float32)
+    mask = np.where(finite_wave_flux & valid_err & ~qual_bad, 0, 1).astype(np.uint8)
+
+    phdr = hdul[0].header
+    shdr = shdu.header
+    ra, dec, ra_key, dec_key = sky_from_header_chain(
+        shdr,
+        phdr,
+        pairs=(("RA", "DEC"),),
+        context=str(source_path),
+    )
+    meta = _spectrum_sky_meta(
+        source_path,
+        ra,
+        dec,
+        ra_key,
+        dec_key,
+        {
+            "z": float(shdr.get("Z", phdr.get("Z", 0.0))),
+            "z_err": float(shdr.get("Z_ERR", phdr.get("Z_ERR", 0.0))),
+            "snr": float(phdr.get("SNR", 0.0) or 0.0),
+            "exptime": float(shdr.get("EXPTIME", phdr.get("EXPTIME", 0.0))),
+            "R": float(shdr.get("SPEC_RES", phdr.get("SPEC_RES", 0.0))),
+            "instr": str(shdr.get("INSTRUME", phdr.get("INSTRUME", "VIMOS")))[:16],
+        },
+    )
+    wcs_attrs = {
+        "wcs_source": "explicit",
+        "n_pix": n_pix,
+    }
+    return [SpectrumRecord(
+        source_id=source_id,
+        ra=ra,
+        dec=dec,
+        flux=flux,
+        ivar=ivar,
+        mask=mask,
+        wavelength=wavelength,
+        meta=meta,
+    )], wcs_attrs
+
+
 def _find_vandels_noise_hdu(hdul: fits.HDUList) -> tuple[int, fits.ImageHDU]:
     """Return the VANDELS 1-D noise estimate extension."""
     for i, hdu in enumerate(hdul):
@@ -2807,6 +2933,8 @@ def _detect_format_from_hdul(hdul, path: Path) -> str:
         return "vvds"
     if _is_zcosmos_hdul(hdul, path):
         return "zcosmos"
+    if _is_legac_hdul(hdul, path):
+        return "legac"
     if _is_ozdes_hdul(hdul, path):
         return "ozdes"
     if stem.startswith("wig") and _is_wig_spectrum_layout(hdul):
@@ -3056,6 +3184,8 @@ def _load_spectrum_records_from_path(
             records, wcs_attrs = _read_ozdes_spectrum(hdul, source_path)
         elif detected_fmt == "zcosmos":
             records, wcs_attrs = _read_zcosmos_spectrum(hdul, source_path)
+        elif detected_fmt == "legac":
+            records, wcs_attrs = _read_legac_spectrum(hdul, source_path)
         elif detected_fmt == "vandels":
             records, wcs_attrs = _read_vandels_spectrum(hdul, source_path)
         elif detected_fmt == "vipers":
@@ -3509,7 +3639,8 @@ def ingest_spectra_from_fits(
         Storage dtype for the mask array (``uint8`` or ``uint16``).
     fmt:
         Force format detection: ``"sdss_boss"``, ``"sdss_spplate"``, ``"desi_coadd"``,
-        ``"2df"``, ``"6df"``, ``"gama"``, ``"wig"``, ``"ozdes"``, ``"zcosmos"``, ``"vandels"``, ``"vipers"``, ``"vuds"``, ``"vvds"``, ``"generic"``.
+        ``"2df"``, ``"6df"``, ``"gama"``, ``"wig"``, ``"ozdes"``, ``"zcosmos"``,
+        ``"legac"``, ``"vandels"``, ``"vipers"``, ``"vuds"``, ``"vvds"``, ``"generic"``.
         Auto-detected from HDU names if ``None``.
     specobj_lookup:
         Parquet/CSV sidecar with ``survey``, ``PLATE``, ``MJD``, ``FIBERID``,

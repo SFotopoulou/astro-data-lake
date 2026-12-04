@@ -105,6 +105,7 @@ comes from a fixed header or the filename; the reader resolves the ID internally
 | `gama` | `SPECID` | Primary header `SPECID` (`--link-id-col` overrides) | Header keywords from `--ra-col/--dec-col` (default `RA` / `DEC`) | `data/G23_Y7_015_265.fit` |
 | `ozdes` | filename column | Full filename (`normalize_object_id(path.name)`) | Header `RA` / `DEC` | `OzDES_*.fits` |
 | `zcosmos` | filename column | Full filename (`normalize_object_id(path.name)`) | Container table or PRIMARY header `RA` / `DEC` | `zCOSMOS_*.fits`; BinTable `WAVE`/`FLUX_REDUCED`/`ERR` |
+| `legac` | filename column | Full filename (`normalize_object_id(path.name)`) | PRIMARY or `PHASE3SPECTRA` header `RA` / `DEC` | `legac_*.fits`; ESO Phase-3 BinTable `WAVE`/`FLUX`/`ERR`/`QUAL` |
 | `vandels` | filename column | Full filename (`normalize_object_id(path.name)`) | Header `PND OBJRA` / `PND OBJDEC` (fallback `RA` / `DEC`) | `sc_*.fits` (PRIMARY + NOISE) |
 | `vipers` | filename column | Full filename (`normalize_object_id(path.name)`) | Header `RA` / `DEC` (table/PRIMARY fallback) | `VIPERS_*.fits` |
 | `vuds` | filename column | Full filename (`normalize_object_id(path.name)`) | Header `LAM CESAM VO ALPHA` / `DELTA` (fallback `RA` / `DEC`) | `sc_*.fits` with `LAM CESAM VO` header |
@@ -119,10 +120,10 @@ alone. Auto-detection runs before `--fmt` is needed, so try
 
 On **catalog** ingest, `--link-id-col`, `--ra-col` and `--dec-col` define how native columns
 map to `_source_id` and to sky position in Parquet. On **spectrum** ingest, most
-survey-specific readers find the ID and position themselves: the OzDES, zCOSMOS, VANDELS,
-WiggleZ, VIPERS, VUDS and VVDS readers hash the spectrum filename, and the 2dF and 6dF readers
-read link keys from FITS extension headers. Do not pass those flags to `dl-ingest-spectra` for
-any of these formats.
+survey-specific readers find the ID and position themselves: the OzDES, zCOSMOS, LEGA-C,
+VANDELS, WiggleZ, VIPERS, VUDS and VVDS readers hash the spectrum filename, and the 2dF and
+6dF readers read link keys from FITS extension headers. Do not pass those flags to
+`dl-ingest-spectra` for any of these formats.
 
 For SDSS/BOSS, DESI coadds, generic 1-D FITS and GAMA, `--link-id-col` (and sky keywords when
 headers differ from the defaults) selects which header value the reader uses, so set it to
@@ -534,6 +535,27 @@ dl-ingest-spectra zCOSMOS_BRIGHT_DR3_000960004_ZCMRa65_M1_Q4_6_1.fits \
 # Auto-detect works when the filename starts with zCOSMOS and layout matches
 dl-ingest-spectra zCOSMOS_BRIGHT_DR3_000960004_ZCMRa65_M1_Q4_6_1.fits \
   --survey zCOSMOS_DR3
+```
+
+### LEGA-C / ESO Phase-3 spectra ingest
+
+LEGA-C 1-D spectra are ESO Phase-3 products: an empty PRIMARY plus a `PHASE3SPECTRA`
+BinTable with vector columns `WAVE`, `FLUX`, `ERR`, and `QUAL`. Inverse variance is
+`1/ERR²` where `ERR > 0`; pixels with non-finite flux/wavelength, non-positive `ERR`, or
+`QUAL != 0` are masked.
+
+**Catalog linkage.** Ingest the catalog with `--link-id-col` set to the column that stores the
+spectrum **filename** (for example `legac_M101_123999_v3.0.fits`). Spectrum ingest derives
+`_source_id` from `normalize_object_id(path.name)`.
+
+```bash
+dl-ingest-catalog legac_catalog.fits --survey LEGA-C \
+  --link-id-col filename --ra-col RA --dec-col DEC
+
+dl-ingest-spectra legac_M101_123999_v3.0.fits --survey LEGA-C --fmt legac
+
+# Auto-detect when the basename starts with legac and the Phase-3 table is present
+dl-ingest-spectra legac_M101_123999_v3.0.fits --survey LEGA-C
 ```
 
 ### VANDELS spectra ingest (stacked only)

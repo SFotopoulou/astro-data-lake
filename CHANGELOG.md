@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **LEGA-C / ESO Phase-3 spectra reader** (`--fmt legac`): auto-detects `legac_*.fits` with a
+  `PHASE3SPECTRA` BinTable (`WAVE`/`FLUX`/`ERR`/`QUAL`); filename-hash link ID; IVAR from `ERR`;
+  mask from non-finite flux/wave, bad `ERR`, or `QUAL != 0`.
+
 ## [0.10.1] - 2026-12-04
 
 ### Added

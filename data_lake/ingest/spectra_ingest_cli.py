@@ -70,6 +70,7 @@ log = logging.getLogger(__name__)
                       "wig",
                       "ozdes",
                       "zcosmos",
+                      "legac",
                       "vandels",
                       "vipers",
                       "vuds",

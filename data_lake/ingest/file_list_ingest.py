@@ -638,6 +638,7 @@ try:
                 "wig",
                 "ozdes",
                 "zcosmos",
+                "legac",
                 "vandels",
                 "vipers",
                 "vuds",
