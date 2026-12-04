@@ -24,11 +24,35 @@ uv venv --python 3.12 .venv
 #   desi     — DESI coadd ingest (pulls in desispec); add when needed
 uv sync --extra dev --extra fitsio
 
-# Activate
+# Activate (optional if you prefer `uv run …`)
 source .venv/bin/activate
 ```
 
-To add or bump dependencies, edit `pyproject.toml` and run `uv lock && uv sync`.
+Extras are listed under [Dependencies](#dependencies). Day-to-day `uv` commands are in the [uv primer](#uv-primer) below.
+
+---
+
+## uv primer
+
+[`uv`](https://docs.astral.sh/uv/) manages the project venv (`.venv`) and the lockfile (`uv.lock`). Prefer it over bare `pip` / `venv` in this repo.
+
+| Goal | Command |
+|------|---------|
+| Install / refresh env from the lockfile | `uv sync` |
+| Include optional extras | `uv sync --extra dev --extra fitsio` (repeat `--extra`) |
+| Install every optional extra | `uv sync --all-extras` |
+| Run a command in the project env (no activate) | `uv run pytest -q` · `uv run dl-init …` · `uv run jupyter lab` |
+| Activate the venv in your shell | `source .venv/bin/activate` |
+| Re-resolve after editing `pyproject.toml` | `uv lock && uv sync` |
+| Bump all locked packages (within constraints) | `uv lock --upgrade && uv sync` |
+| Bump one package | `uv lock --upgrade-package PACKAGE && uv sync` |
+| Exact lockfile install (CI / reproducible) | `uv sync --locked` |
+
+Notes:
+
+- `uv sync` creates `.venv` if it is missing; pin the interpreter with `uv venv --python 3.12` (as in Step 1) when you need a specific version.
+- Extras are **not** installed unless you pass `--extra` / `--all-extras`.
+- `rapids` and `ml` can be heavy or platform-specific; add them only when you need them (see [Dependencies](#dependencies)).
 
 ---
 
