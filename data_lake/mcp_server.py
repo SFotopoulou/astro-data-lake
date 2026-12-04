@@ -2,7 +2,8 @@
 Read-only MCP server exposing project documentation and lake discovery tools.
 
 Run via ``dl-mcp-docs`` (stdio transport for Cursor and other MCP clients).
-Requires the ``mcp`` optional extra: ``uv sync --extra mcp``.
+Requires the ``mcp`` optional extra: ``uv sync --extra mcp`` or
+``pip install "astro-data-lake[mcp]"``.
 """
 
 from __future__ import annotations

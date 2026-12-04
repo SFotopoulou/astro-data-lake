@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astro-data-lake"
-version = "0.10.0"
+version = "0.10.1"
 description = "Astronomy data lake: wide multi-survey catalogs (HATS-style Parquet) + galaxy cutout stacks (Zarr v3)"
 readme = "README.md"
 license = "MIT"
@@ -138,6 +138,7 @@ where = ["."]
 include = ["data_lake*"]
 
 [tool.setuptools.package-data]
+"data_lake" = ["bundled_docs/**/*.md"]
 "data_lake.homogenize" = ["bandpass.json", "transforms/*.json", "surveys/*.json", "bandpasses/*.ecsv", "bandpasses/README.md"]
 
 [tool.pytest.ini_options]
@@ -146,4 +147,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "gpu: tests requiring CUDA and the optional [rapids] extra",
+    "slow: builds a wheel and installs it (skip in fast local loops)",
 ]

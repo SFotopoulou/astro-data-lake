@@ -2,7 +2,8 @@
 Read-only MCP server exposing lake discovery, provenance, query building,
 QA, cost advice, and ingest recommendations.
 
-Run via ``dl-mcp-lake`` (stdio transport). Requires ``uv sync --extra mcp``.
+Run via ``dl-mcp-lake`` (stdio transport). Requires ``uv sync --extra mcp`` or
+``pip install "astro-data-lake[mcp]"``.
 """
 
 from __future__ import annotations

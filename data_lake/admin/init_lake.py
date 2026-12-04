@@ -345,6 +345,6 @@ def dl_init(
     click.echo("")
     click.echo("Next steps:")
     click.echo(f"  export DATA_LAKE_CONFIG={deployment / 'lake_config.toml'}")
-    click.echo(f"  # Ingest operators only:")
+    click.echo("  # Ingest operators only:")
     click.echo(f"  export {INGEST_TOKEN_ENV}='<your ingest token>'")
     click.echo("  dl-ingest-spectra <fits files>  # output_root etc. come from the config")

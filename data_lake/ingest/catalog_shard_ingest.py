@@ -842,7 +842,7 @@ def _iter_shard_parts(
     survey_root = shard_root / survey
     if not survey_root.exists():
         return
-    for npix_dir in sorted(survey_root.rglob(f"Npix=*")):
+    for npix_dir in sorted(survey_root.rglob("Npix=*")):
         if not npix_dir.is_dir():
             continue
         try:

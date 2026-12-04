@@ -4,19 +4,28 @@ The `dl-mcp-docs` command runs a Model Context Protocol (MCP) server that lets a
 
 ## Install
 
+From a checkout:
+
 ```bash
 uv sync --extra mcp
 ```
 
+From PyPI (no clone required; markdown docs ship inside the wheel):
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install "astro-data-lake[mcp]"
+```
+
 ## Configure Cursor
 
-Copy the example config, which defines both MCP servers:
+**Checkout:** copy the example config, which defines both MCP servers:
 
 ```bash
 cp .cursor/mcp.json.example .cursor/mcp.json
 ```
 
-In `.cursor/mcp.json`, set `DATA_LAKE_CONFIG` to the path of your `lake_config.toml` (the same file the `dl-*` commands use). To run only the docs server:
+In `.cursor/mcp.json`, set `DATA_LAKE_CONFIG` to the path of your `lake_config.toml` (the same file the `dl-*` commands use). To run only the docs server from a checkout:
 
 ```json
 {
@@ -32,7 +41,22 @@ In `.cursor/mcp.json`, set `DATA_LAKE_CONFIG` to the path of your `lake_config.t
 }
 ```
 
-Open the repository as your Cursor workspace so `uv run` finds the project. The server reads the `docs/` folder that sits next to the `data_lake` package, so it needs a source checkout of the repository. Restart Cursor (or reload MCP servers) after changing the config.
+**PyPI / venv:** point Cursor at the installed console script (no `uv run` needed):
+
+```json
+{
+  "mcpServers": {
+    "astro-data-lake-docs": {
+      "command": "/absolute/path/to/.venv/bin/dl-mcp-docs",
+      "env": {
+        "DATA_LAKE_CONFIG": "/data/lake/lake_config.toml"
+      }
+    }
+  }
+}
+```
+
+Restart Cursor (or reload MCP servers) after changing the config.
 
 ## Tools
 
@@ -40,7 +64,7 @@ Open the repository as your Cursor workspace so `uv run` finds the project. The 
 |------|---------|
 | `search_docs` | Keyword search across `docs/`; matches in headings and file paths rank higher. Arguments: `query`, `limit` (default 5). |
 | `get_doc_section` | Fetch a whole file by path (`ingest/spectra.md`) or `docs://` URI, or one section by its heading or section ID. |
-| `list_dl_commands` | List every `dl-*` entry point in `pyproject.toml`. |
+| `list_dl_commands` | List every installed `dl-*` console script. |
 | `describe_lake` | Lake registry summary, same output as `dl-describe-lake --json`. Optional `kind` (`ingested`, `product`, `crossmatch`), `modality`, `refresh`, `count_total` (default true). |
 | `describe_survey` | Column manifest for one survey, same output as `dl-describe-survey --json`. Arguments: `survey`, `modality` (default `catalog`), `rebuild`. |
 

@@ -203,7 +203,7 @@ Optional extras:
 | `dev` | Development, notebooks, matplotlib | `uv sync --extra dev` |
 | `fitsio` | Fast FITS reading (large catalogs) | `uv sync --extra fitsio` |
 | `desi` | DESI coadd ingest (adds `desispec`) | `uv sync --extra desi` |
-| `mcp` | MCP server for AI agents | `uv sync --extra mcp` |
+| `mcp` | MCP servers for AI agents (`dl-mcp-docs`, `dl-mcp-lake`) | `uv sync --extra mcp` or `pip install "astro-data-lake[mcp]"` |
 | `viz` | SED + spectrum plots (`dl-plot-source`) | `uv sync --extra viz` |
 | `ml` | PyTorch datasets (`data_lake.ml`, adds `torch`) | `uv sync --extra ml` |
 | `moc` | No-op alias (mocpy is already core) | `uv sync --extra moc` |

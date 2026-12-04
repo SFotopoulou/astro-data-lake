@@ -1,8 +1,8 @@
 """
 Documentation index for human and MCP consumers.
 
-Chunks markdown under ``docs/`` by heading, supports keyword search, and lists
-``dl-*`` CLI entry points from ``pyproject.toml``.
+Chunks markdown under ``docs/`` (or the wheel-bundled copy) by heading, supports
+keyword search, and lists ``dl-*`` CLI entry points from package metadata.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Iterator
 
@@ -34,7 +35,14 @@ def _repo_root() -> Path:
 
 
 def docs_root() -> Path:
-    """Absolute path to the ``docs/`` directory."""
+    """Absolute path to the documentation markdown tree.
+
+    Prefer ``data_lake/bundled_docs`` (wheel package data / checkout symlink to
+    repo ``docs/``). Fall back to repo-root ``docs/`` when the bundle is absent.
+    """
+    bundled = Path(__file__).resolve().parent / "bundled_docs"
+    if bundled.is_dir() and any(bundled.rglob("*.md")):
+        return bundled
     return _repo_root() / "docs"
 
 
@@ -184,14 +192,33 @@ def search_docs(query: str, *, limit: int = 5) -> list[dict[str, str]]:
     return out
 
 
-def list_cli_commands() -> list[dict[str, str]]:
-    """Return ``dl-*`` script names and module entry points from pyproject.toml."""
-    data = tomllib.loads(_pyproject_path().read_text(encoding="utf-8"))
+def _cli_commands_from_pyproject() -> list[dict[str, str]]:
+    path = _pyproject_path()
+    if not path.is_file():
+        return []
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
     scripts: dict[str, str] = data.get("project", {}).get("scripts", {})
     return [
         {"name": name, "entry_point": target}
         for name, target in sorted(scripts.items())
         if name.startswith("dl-")
+    ]
+
+
+def list_cli_commands() -> list[dict[str, str]]:
+    """Return ``dl-*`` script names and module entry points.
+
+    In a source checkout, prefer ``pyproject.toml`` (authoritative). From a
+    wheel install, fall back to installed ``console_scripts`` metadata.
+    """
+    from_pyproject = _cli_commands_from_pyproject()
+    if from_pyproject:
+        return from_pyproject
+    eps = entry_points(group="console_scripts")
+    return [
+        {"name": ep.name, "entry_point": ep.value}
+        for ep in sorted(eps, key=lambda e: e.name)
+        if ep.name.startswith("dl-")
     ]
 
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-04
+
+### Added
+
+- **Docs bundled in the wheel** as `data_lake/bundled_docs/` (symlink to repo `docs/` in a checkout) so `dl-mcp-docs` search and `docs://` resources work after `pip install "astro-data-lake[mcp]"`.
+- Wheel smoke test that a clean install sees non-empty doc paths and `dl-*` console scripts.
+
+### Changed
+
+- `list_cli_commands` / MCP `list_dl_commands` read installed `console_scripts` metadata (with a `pyproject.toml` fallback in a source tree).
+- MCP install docs cover PyPI + venv binary Cursor config as well as `uv sync --extra mcp`.
+
 ## [0.10.0] - 2026-11-18
 
 ### Changed

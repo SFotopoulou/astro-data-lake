@@ -4,20 +4,28 @@ The `dl-mcp-lake` command runs a Model Context Protocol (MCP) server, over stdio
 
 ## Install
 
+From a checkout:
+
 ```bash
 uv sync --extra mcp
 ```
 
+From PyPI:
+
+```bash
+pip install "astro-data-lake[mcp]"
+```
+
 ## Configure Cursor
 
-Copy the example config and set `DATA_LAKE_CONFIG` to the path of your `lake_config.toml`:
+**Checkout:** copy the example config and set `DATA_LAKE_CONFIG` to the path of your `lake_config.toml`:
 
 ```bash
 cp .cursor/mcp.json.example .cursor/mcp.json
 # Edit DATA_LAKE_CONFIG to point at your lake_config.toml
 ```
 
-The example defines both servers. To run the explorer only:
+The example defines both servers. To run the explorer only from a checkout:
 
 ```json
 {
@@ -25,6 +33,21 @@ The example defines both servers. To run the explorer only:
     "astro-data-lake-explorer": {
       "command": "uv",
       "args": ["run", "--extra", "mcp", "dl-mcp-lake"],
+      "env": {
+        "DATA_LAKE_CONFIG": "/data/lake/lake_config.toml"
+      }
+    }
+  }
+}
+```
+
+**PyPI / venv:**
+
+```json
+{
+  "mcpServers": {
+    "astro-data-lake-explorer": {
+      "command": "/absolute/path/to/.venv/bin/dl-mcp-lake",
       "env": {
         "DATA_LAKE_CONFIG": "/data/lake/lake_config.toml"
       }

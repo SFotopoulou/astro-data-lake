@@ -13,11 +13,19 @@ Use the explorer alone unless you also want documentation search. It already inc
 
 ## Install
 
+Checkout:
+
 ```bash
 uv sync --extra mcp
 ```
 
-Both servers come with the same `mcp` extra; nothing else is needed.
+PyPI (docs markdown is bundled in the wheel from 0.10.1):
+
+```bash
+pip install "astro-data-lake[mcp]"
+```
+
+Both servers come with the same `mcp` extra. For a venv install, set each Cursor server `command` to the absolute path of `dl-mcp-docs` or `dl-mcp-lake` under `.venv/bin/` (see [MCP docs](mcp.md) and [MCP lake](mcp-lake.md)).
 
 ## Lake configuration
 
