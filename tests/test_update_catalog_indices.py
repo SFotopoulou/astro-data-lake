@@ -737,3 +737,37 @@ class TestCutoutFileListParallelPatch:
         tiles = list((tmp_path / "catalogs" / "cut_par").rglob("Npix=*.parquet"))
         merged = pa.concat_tables([pq.read_table(t) for t in tiles])
         assert all(v >= 0 for v in merged.column("_cutout_index").to_pylist())
+
+
+class TestPatchCatalogParquetFileIdSet:
+    def test_precomputed_source_id_set_matches_implicit(self, tmp_path: Path) -> None:
+        """Hoisted ``source_id_set`` must match building the set inside the patcher."""
+        from data_lake.ingest.update_catalog_indices import _patch_catalog_parquet_file
+
+        tile_a = tmp_path / "Npix=1.parquet"
+        tile_b = tmp_path / "Npix=1_copy.parquet"
+        table = pa.table({
+            "_source_id": pa.array([10, 20, 30], type=pa.int64()),
+            "_spectrum_index": pa.array([-1, 5, -1], type=pa.int64()),
+            "_spectrum_npix": pa.array([-1, 9, -1], type=pa.int64()),
+        })
+        pq.write_table(table, tile_a)
+        pq.write_table(table, tile_b)
+
+        index_map = {10: (3, 0), 30: (3, 1)}
+        kwargs = dict(
+            sid_col="_source_id",
+            index_col="_spectrum_index",
+            npix_col="_spectrum_npix",
+            reset_unmatched=True,
+        )
+        assert _patch_catalog_parquet_file(tile_a, index_map, **kwargs)
+        assert _patch_catalog_parquet_file(
+            tile_b, index_map, source_id_set=set(index_map), **kwargs,
+        )
+        a = pq.ParquetFile(tile_a).read()
+        b = pq.ParquetFile(tile_b).read()
+        assert a.column("_spectrum_index").to_pylist() == [0, -1, 1]
+        assert a.column("_spectrum_npix").to_pylist() == [3, -1, 3]
+        assert a.column("_spectrum_index").to_pylist() == b.column("_spectrum_index").to_pylist()
+        assert a.column("_spectrum_npix").to_pylist() == b.column("_spectrum_npix").to_pylist()

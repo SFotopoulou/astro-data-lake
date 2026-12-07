@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Catalog index rebuild** (`dl-rebuild-catalog-indices` and batch `--update-catalog`) builds the spectrum/cutout `_source_id` set once per run instead of once per catalog tile.
+
 ### Added
 
 - **LEGA-C / ESO Phase-3 spectra reader** (`--fmt legac`): auto-detects `legac_*.fits` with a

@@ -145,6 +145,7 @@ def _patch_catalog_parquet_file(
     index_col: str,
     npix_col: str,
     reset_unmatched: bool = False,
+    source_id_set: set[int] | None = None,
 ) -> bool:
     """Patch one catalog Parquet tile; return True if the file was rewritten.
 
@@ -156,6 +157,11 @@ def _patch_catalog_parquet_file(
     When *reset_unmatched* is True (full Zarr-tile rebuild), rows whose
     ``sid_col`` value is absent from *source_id_to_tile* get ``-1`` for both
     columns.
+
+    *source_id_set* should be ``set(source_id_to_tile)`` when the caller
+    patches many tiles from the same map.  Building that set once avoids
+    repeating a multi-million-key construction on every catalog file.
+    When omitted, the set is built locally for this tile.
 
     Two-phase I/O: reads only [sid_col, index_col, npix_col] to decide whether
     a write is needed, then reads the full table only when a change is required.
@@ -193,7 +199,8 @@ def _patch_catalog_parquet_file(
         int(ids[i]) if valid_mask[i] else None for i in range(len(ids))
     ]
 
-    source_id_set = set(source_id_to_tile.keys())
+    if source_id_set is None:
+        source_id_set = set(source_id_to_tile)
     matches = [sid for sid in tile_ids if sid is not None and sid in source_id_set]
     if not matches and not reset_unmatched:
         return False
@@ -277,6 +284,7 @@ def _npix_from_tile_name(name: str) -> int:
 
 # Process-pool worker state for parallel catalog patching.
 _WORKER_INDEX_MAP: dict[int, tuple[int, int]] | None = None
+_WORKER_ID_SET: set[int] | None = None
 _WORKER_PATCH_COLS: tuple[str, str, str] | None = None  # sid_col, index_col, npix_col
 
 
@@ -293,13 +301,18 @@ def _init_catalog_patch_worker(
     index_col: str,
     npix_col: str,
 ) -> None:
-    global _WORKER_INDEX_MAP, _WORKER_PATCH_COLS
+    global _WORKER_INDEX_MAP, _WORKER_ID_SET, _WORKER_PATCH_COLS
     _WORKER_INDEX_MAP = index_map
+    _WORKER_ID_SET = set(index_map)
     _WORKER_PATCH_COLS = (sid_col, index_col, npix_col)
 
 
 def _catalog_patch_worker(config: _CatalogPatchConfig) -> bool:
-    if _WORKER_INDEX_MAP is None or _WORKER_PATCH_COLS is None:
+    if (
+        _WORKER_INDEX_MAP is None
+        or _WORKER_ID_SET is None
+        or _WORKER_PATCH_COLS is None
+    ):
         raise RuntimeError("catalog patch worker not initialized")
     sid_col, index_col, npix_col = _WORKER_PATCH_COLS
     return _patch_catalog_parquet_file(
@@ -309,6 +322,7 @@ def _catalog_patch_worker(config: _CatalogPatchConfig) -> bool:
         index_col=index_col,
         npix_col=npix_col,
         reset_unmatched=True,
+        source_id_set=_WORKER_ID_SET,
     )
 
 
@@ -329,6 +343,8 @@ def _patch_all_catalog_tiles(
     """
     if not all_parquet:
         return 0
+
+    source_id_set = set(index_map)
 
     if n_workers > 1:
         configs = [_CatalogPatchConfig(tile_file=str(p)) for p in all_parquet]
@@ -380,6 +396,7 @@ def _patch_all_catalog_tiles(
             index_col=index_col,
             npix_col=npix_col,
             reset_unmatched=True,
+            source_id_set=source_id_set,
         ):
             n_modified += 1
     return n_modified
@@ -557,6 +574,7 @@ def update_index_column(
     # First pass: patch matched tiles (adds npix_col when absent on patched tiles).
     n_modified = 0
     patched: set[Path] = set()
+    source_id_set = set(normalised)
     for tile_file in all_parquet:
         if _patch_catalog_parquet_file(
             tile_file,
@@ -564,6 +582,7 @@ def update_index_column(
             sid_col=sid_col,
             index_col=index_col,
             npix_col=npix_col,
+            source_id_set=source_id_set,
         ):
             n_modified += 1
             patched.add(tile_file)
