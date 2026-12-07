@@ -24,7 +24,8 @@ from __future__ import annotations
 from data_lake.cli_utils import healpix_order_option
 import json
 import logging
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -137,19 +138,110 @@ def _read_id_column_as_int64(col: "pa.Array | pa.ChunkedArray") -> "tuple[np.nda
     return ids_out, valid_out
 
 
+@dataclass(frozen=True)
+class IndexLookup:
+    """``source_id -> (zarr_npix, local_index)`` as three aligned int64 arrays.
+
+    *keys* is sorted and unique, so a whole catalog tile is resolved with one
+    ``np.searchsorted`` call.  Uses 24 bytes per entry, versus several hundred
+    for a ``dict`` of tuples.
+    """
+
+    keys: np.ndarray
+    npix: np.ndarray
+    local: np.ndarray
+
+    _FILES = ("keys.npy", "npix.npy", "local.npy")
+
+    def __len__(self) -> int:
+        return int(self.keys.shape[0])
+
+    @classmethod
+    def empty(cls) -> "IndexLookup":
+        z = np.empty(0, dtype=np.int64)
+        return cls(z, z, z)
+
+    @classmethod
+    def from_arrays(
+        cls, keys: np.ndarray, npix: np.ndarray, local: np.ndarray,
+    ) -> "IndexLookup":
+        """Build from unsorted arrays; for duplicate keys the **last** entry wins."""
+        keys = np.asarray(keys, dtype=np.int64)
+        npix = np.asarray(npix, dtype=np.int64)
+        local = np.asarray(local, dtype=np.int64)
+        if keys.size == 0:
+            return cls.empty()
+        order = np.argsort(keys, kind="stable")
+        sorted_keys = keys[order]
+        last = np.empty(sorted_keys.shape[0], dtype=bool)
+        last[:-1] = sorted_keys[1:] != sorted_keys[:-1]
+        last[-1] = True
+        keep = order[last]
+        return cls(sorted_keys[last], npix[keep], local[keep])
+
+    @classmethod
+    def from_mapping(cls, mapping: "dict[int, tuple[int, int]]") -> "IndexLookup":
+        n = len(mapping)
+        keys = np.fromiter(mapping.keys(), dtype=np.int64, count=n)
+        vals = np.fromiter(
+            (x for v in mapping.values() for x in v), dtype=np.int64, count=2 * n,
+        ).reshape(n, 2) if n else np.empty((0, 2), dtype=np.int64)
+        return cls.from_arrays(keys, vals[:, 0], vals[:, 1])
+
+    def to_dict(self) -> dict[int, tuple[int, int]]:
+        return {
+            k: (n, i)
+            for k, n, i in zip(self.keys.tolist(), self.npix.tolist(), self.local.tolist())
+        }
+
+    def match(self, ids: np.ndarray, valid: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
+        """Return ``(hit_mask, positions)``; ``positions[hit_mask]`` index the lookup arrays."""
+        n_keys = self.keys.shape[0]
+        if n_keys == 0 or ids.size == 0:
+            return np.zeros(ids.shape[0], dtype=bool), np.zeros(ids.shape[0], dtype=np.intp)
+        pos = np.searchsorted(self.keys, ids)
+        np.minimum(pos, n_keys - 1, out=pos)
+        hit = valid & (self.keys[pos] == ids)
+        return hit, pos
+
+    def save(self, directory: Path) -> None:
+        for name, arr in zip(self._FILES, (self.keys, self.npix, self.local)):
+            np.save(directory / name, arr, allow_pickle=False)
+
+    @classmethod
+    def load(cls, directory: Path, *, mmap: bool = True) -> "IndexLookup":
+        mode = "r" if mmap else None
+        arrs = [np.load(directory / name, mmap_mode=mode, allow_pickle=False) for name in cls._FILES]
+        return cls(*arrs)
+
+
+def _as_lookup(index: "IndexLookup | dict[int, tuple[int, int]]") -> IndexLookup:
+    return index if isinstance(index, IndexLookup) else IndexLookup.from_mapping(index)
+
+
+def _normalize_id_array(sids: np.ndarray) -> np.ndarray:
+    """Vectorised ``normalize_object_id`` for integer arrays; per-element otherwise."""
+    if sids.dtype.kind in "iu":
+        return sids.astype(np.int64, copy=False)
+    return np.fromiter(
+        (normalize_object_id(x) for x in sids.tolist()), dtype=np.int64, count=sids.shape[0],
+    )
+
+
 def _patch_catalog_parquet_file(
     tile_file: Path,
-    source_id_to_tile: dict[int, tuple[int, int]],
+    source_id_to_tile: "IndexLookup | dict[int, tuple[int, int]]",
     *,
     sid_col: str,
     index_col: str,
     npix_col: str,
     reset_unmatched: bool = False,
-    source_id_set: set[int] | None = None,
 ) -> bool:
     """Patch one catalog Parquet tile; return True if the file was rewritten.
 
-    ``source_id_to_tile`` maps ``source_id -> (zarr_npix, local_index)``.
+    ``source_id_to_tile`` maps ``source_id -> (zarr_npix, local_index)``, either
+    as an :class:`IndexLookup` or a plain dict.  Callers patching many tiles
+    should pass an ``IndexLookup`` built once; a dict is converted per call.
 
     Both ``index_col`` (local Zarr row) and ``npix_col`` (which Zarr tile)
     are updated so that readers can open the correct tile at any HEALPix order.
@@ -158,17 +250,13 @@ def _patch_catalog_parquet_file(
     ``sid_col`` value is absent from *source_id_to_tile* get ``-1`` for both
     columns.
 
-    *source_id_set* should be ``set(source_id_to_tile)`` when the caller
-    patches many tiles from the same map.  Building that set once avoids
-    repeating a multi-million-key construction on every catalog file.
-    When omitted, the set is built locally for this tile.
-
     Two-phase I/O: reads only [sid_col, index_col, npix_col] to decide whether
     a write is needed, then reads the full table only when a change is required.
     For large catalogs (many columns) this avoids deserialising every column on
     the common "tile already correct" path, which can be >90 % of tiles on
     re-runs.
     """
+    lookup = _as_lookup(source_id_to_tile)
     schema = pq.read_schema(str(tile_file))
     if sid_col not in schema.names:
         log.warning(
@@ -194,15 +282,9 @@ def _patch_catalog_parquet_file(
     )
 
     ids, valid_mask = _read_id_column_as_int64(probe.column(sid_col))
-    # Build tile_ids list (None for nulls) – needed for id_to_row and reset loop.
-    tile_ids: list[int | None] = [
-        int(ids[i]) if valid_mask[i] else None for i in range(len(ids))
-    ]
-
-    if source_id_set is None:
-        source_id_set = set(source_id_to_tile)
-    matches = [sid for sid in tile_ids if sid is not None and sid in source_id_set]
-    if not matches and not reset_unmatched:
+    hit, pos = lookup.match(ids, valid_mask)
+    n_matched = int(hit.sum())
+    if n_matched == 0 and not reset_unmatched:
         return False
 
     # Compute what the new arrays should look like (still using probe columns).
@@ -223,23 +305,14 @@ def _patch_catalog_parquet_file(
         npix_arr = np.full(n_rows, -1, dtype=np.int64)
         log.debug("Adding missing column %s to %s", npix_col, tile_file.name)
 
-    id_to_row: dict[int, list[int]] = {}
-    for row_i, sid in enumerate(tile_ids):
-        if sid is None:
-            continue
-        id_to_row.setdefault(sid, []).append(row_i)
-
-    for sid in matches:
-        zarr_npix, local_idx = source_id_to_tile[sid]
-        for row_i in id_to_row[sid]:
-            idx_arr[row_i] = local_idx
-            npix_arr[row_i] = zarr_npix
+    if n_matched:
+        hit_pos = pos[hit]
+        idx_arr[hit] = lookup.local[hit_pos]
+        npix_arr[hit] = lookup.npix[hit_pos]
 
     if reset_unmatched:
-        for row_i, sid in enumerate(tile_ids):
-            if sid is None or sid not in source_id_set:
-                idx_arr[row_i] = -1
-                npix_arr[row_i] = -1
+        idx_arr[~hit] = -1
+        npix_arr[~hit] = -1
 
     # --- Early exit: skip the expensive full-table read + write when the
     # existing on-disk values are already identical to what we'd write. ---
@@ -274,7 +347,7 @@ def _patch_catalog_parquet_file(
         write_statistics=True,
         use_dictionary=True,
     )
-    log.debug("Updated %d rows in %s", len(matches), tile_file.name)
+    log.debug("Updated %d rows in %s", n_matched, tile_file.name)
     return True
 
 
@@ -282,9 +355,11 @@ def _npix_from_tile_name(name: str) -> int:
     return int(name.split("=")[-1].split(".")[0])
 
 
+_PATCH_QUEUE_FACTOR = 4
+_METADATA_SCAN_THREADS = 16
+
 # Process-pool worker state for parallel catalog patching.
-_WORKER_INDEX_MAP: dict[int, tuple[int, int]] | None = None
-_WORKER_ID_SET: set[int] | None = None
+_WORKER_LOOKUP: IndexLookup | None = None
 _WORKER_PATCH_COLS: tuple[str, str, str] | None = None  # sid_col, index_col, npix_col
 
 
@@ -296,39 +371,34 @@ class _CatalogPatchConfig:
 
 
 def _init_catalog_patch_worker(
-    index_map: dict[int, tuple[int, int]],
+    lookup_dir: str,
     sid_col: str,
     index_col: str,
     npix_col: str,
 ) -> None:
-    global _WORKER_INDEX_MAP, _WORKER_ID_SET, _WORKER_PATCH_COLS
-    _WORKER_INDEX_MAP = index_map
-    _WORKER_ID_SET = set(index_map)
+    global _WORKER_LOOKUP, _WORKER_PATCH_COLS
+    # Memory-mapped: all workers share the page cache instead of holding copies.
+    _WORKER_LOOKUP = IndexLookup.load(Path(lookup_dir), mmap=True)
     _WORKER_PATCH_COLS = (sid_col, index_col, npix_col)
 
 
 def _catalog_patch_worker(config: _CatalogPatchConfig) -> bool:
-    if (
-        _WORKER_INDEX_MAP is None
-        or _WORKER_ID_SET is None
-        or _WORKER_PATCH_COLS is None
-    ):
+    if _WORKER_LOOKUP is None or _WORKER_PATCH_COLS is None:
         raise RuntimeError("catalog patch worker not initialized")
     sid_col, index_col, npix_col = _WORKER_PATCH_COLS
     return _patch_catalog_parquet_file(
         Path(config.tile_file),
-        _WORKER_INDEX_MAP,
+        _WORKER_LOOKUP,
         sid_col=sid_col,
         index_col=index_col,
         npix_col=npix_col,
         reset_unmatched=True,
-        source_id_set=_WORKER_ID_SET,
     )
 
 
 def _patch_all_catalog_tiles(
     all_parquet: list[Path],
-    index_map: dict[int, tuple[int, int]],
+    index_map: "IndexLookup | dict[int, tuple[int, int]]",
     *,
     sid_col: str,
     index_col: str,
@@ -344,40 +414,22 @@ def _patch_all_catalog_tiles(
     if not all_parquet:
         return 0
 
-    source_id_set = set(index_map)
+    lookup = _as_lookup(index_map)
 
     if n_workers > 1:
-        configs = [_CatalogPatchConfig(tile_file=str(p)) for p in all_parquet]
-        pbar: Any = None
-        if show_progress:
-            try:
-                from tqdm.auto import tqdm
-                pbar = tqdm(total=len(configs), unit="tile", desc="patching catalog")
-            except ImportError:
-                pass
+        import tempfile
 
-        n_modified = 0
-        from data_lake.mp_context import safe_mp_context
-
-        with ProcessPoolExecutor(
-            max_workers=n_workers,
-            mp_context=safe_mp_context(),
-            initializer=_init_catalog_patch_worker,
-            initargs=(index_map, sid_col, index_col, npix_col),
-        ) as pool:
-            futures = {pool.submit(_catalog_patch_worker, cfg): cfg for cfg in configs}
-            for fut in as_completed(futures):
-                if pbar is not None:
-                    pbar.update(1)
-                try:
-                    if fut.result():
-                        n_modified += 1
-                except Exception as exc:
-                    cfg = futures[fut]
-                    log.warning("Failed to patch catalog tile %s: %s", cfg.tile_file, exc)
-        if pbar is not None:
-            pbar.close()
-        return n_modified
+        with tempfile.TemporaryDirectory(prefix="dl-index-lookup-") as lookup_dir:
+            lookup.save(Path(lookup_dir))
+            return _patch_tiles_parallel(
+                all_parquet,
+                lookup_dir,
+                sid_col=sid_col,
+                index_col=index_col,
+                npix_col=npix_col,
+                n_workers=n_workers,
+                show_progress=show_progress,
+            )
 
     tiles_iter: Any = all_parquet
     if show_progress:
@@ -391,14 +443,69 @@ def _patch_all_catalog_tiles(
     for cat_tile in tiles_iter:
         if _patch_catalog_parquet_file(
             cat_tile,
-            index_map,
+            lookup,
             sid_col=sid_col,
             index_col=index_col,
             npix_col=npix_col,
             reset_unmatched=True,
-            source_id_set=source_id_set,
         ):
             n_modified += 1
+    return n_modified
+
+
+def _patch_tiles_parallel(
+    all_parquet: list[Path],
+    lookup_dir: str,
+    *,
+    sid_col: str,
+    index_col: str,
+    npix_col: str,
+    n_workers: int,
+    show_progress: bool,
+) -> int:
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    from data_lake.mp_context import safe_mp_context
+
+    pbar: Any = None
+    if show_progress:
+        try:
+            from tqdm.auto import tqdm
+            pbar = tqdm(total=len(all_parquet), unit="tile", desc="patching catalog")
+        except ImportError:
+            pass
+
+    max_in_flight = n_workers * _PATCH_QUEUE_FACTOR
+    n_modified = 0
+    tiles = iter(all_parquet)
+    with ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=safe_mp_context(),
+        initializer=_init_catalog_patch_worker,
+        initargs=(lookup_dir, sid_col, index_col, npix_col),
+    ) as pool:
+        pending: dict[Any, str] = {}
+        while True:
+            while len(pending) < max_in_flight:
+                tile = next(tiles, None)
+                if tile is None:
+                    break
+                fut = pool.submit(_catalog_patch_worker, _CatalogPatchConfig(tile_file=str(tile)))
+                pending[fut] = str(tile)
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                tile_file = pending.pop(fut)
+                if pbar is not None:
+                    pbar.update(1)
+                try:
+                    if fut.result():
+                        n_modified += 1
+                except Exception as exc:
+                    log.warning("Failed to patch catalog tile %s: %s", tile_file, exc)
+    if pbar is not None:
+        pbar.close()
     return n_modified
 
 
@@ -421,8 +528,10 @@ def update_index_column_from_zarr_tiles(
     Complexity is O(n_zarr_tiles + n_catalog_tiles) instead of the previous
     O(n_zarr × n_catalog) pattern (one full catalog scan per Zarr tile).
 
-    For surveys with millions of spectra the in-memory map is typically
-    100–200 MB (one dict entry per Zarr row); well within RAM on modern hosts.
+    The map is held as an :class:`IndexLookup` (24 bytes per Zarr row, e.g.
+    ~0.5 GB for 20 M spectra).  With ``n_workers > 1`` it is written to a
+    temporary directory and memory-mapped by every worker, so RAM does not
+    grow with the worker count.
     """
     lake_root = Path(lake_root)
     catalog_root = lake_root / "catalogs" / survey_name
@@ -450,19 +559,22 @@ def update_index_column_from_zarr_tiles(
         index_col, npix_col, resolved_cat_healpix_order, sid_col,
     )
 
-    index_map = build_index_map_from_zarr(
+    t0 = time.perf_counter()
+    index_map = build_index_lookup_from_zarr(
         lake_root,
         survey_name,
         kind=kind,
         show_progress=show_progress,
     )
-    if not index_map:
+    log.info("Phase zarr-scan: %d entries in %.1fs", len(index_map), time.perf_counter() - t0)
+    if not len(index_map):
         log.warning(
             "No source IDs found in %s tiles for survey=%r; catalog indices unchanged",
             kind, survey_name,
         )
         return 0
 
+    t0 = time.perf_counter()
     n_modified = _patch_all_catalog_tiles(
         all_parquet,
         index_map,
@@ -472,8 +584,12 @@ def update_index_column_from_zarr_tiles(
         n_workers=n_workers,
         show_progress=show_progress,
     )
+    log.info(
+        "Phase catalog-patch: %d/%d tile(s) rewritten in %.1fs",
+        n_modified, len(all_parquet), time.perf_counter() - t0,
+    )
 
-    if index_map and n_modified == 0:
+    if n_modified == 0:
         log.warning(
             "No catalog tiles were modified for survey=%r (kind=%r, %d Zarr source IDs). "
             "Possible causes: survey name mismatch, no catalog ingested yet, "
@@ -486,8 +602,14 @@ def update_index_column_from_zarr_tiles(
         index_col, n_modified, len(index_map), survey_name, sid_col,
     )
     if n_modified > 0:
-        _regenerate_metadata_from_all_tiles(catalog_root)
+        _regenerate_metadata_timed(catalog_root)
     return n_modified
+
+
+def _regenerate_metadata_timed(catalog_root: Path) -> None:
+    t0 = time.perf_counter()
+    _regenerate_metadata_from_all_tiles(catalog_root, max_workers=_METADATA_SCAN_THREADS)
+    log.info("Phase metadata: regenerated _metadata in %.1fs", time.perf_counter() - t0)
 
 
 def update_index_column(
@@ -574,15 +696,14 @@ def update_index_column(
     # First pass: patch matched tiles (adds npix_col when absent on patched tiles).
     n_modified = 0
     patched: set[Path] = set()
-    source_id_set = set(normalised)
+    lookup = IndexLookup.from_mapping(normalised)
     for tile_file in all_parquet:
         if _patch_catalog_parquet_file(
             tile_file,
-            normalised,
+            lookup,
             sid_col=sid_col,
             index_col=index_col,
             npix_col=npix_col,
-            source_id_set=source_id_set,
         ):
             n_modified += 1
             patched.add(tile_file)
@@ -625,8 +746,7 @@ def update_index_column(
     # Regenerate aggregate _metadata
     if n_modified > 0:
         try:
-            _regenerate_metadata_from_all_tiles(catalog_root)
-            log.debug("Regenerated _metadata for %s", catalog_root.name)
+            _regenerate_metadata_timed(catalog_root)
         except Exception as exc:
             log.warning("Could not regenerate _metadata: %s", exc)
 
@@ -655,6 +775,27 @@ def build_index_map_from_zarr(
     kind:
         ``"spectrum"`` scans ``spectra/<survey>/`` tiles;
         ``"cutout"`` scans ``cutouts/<survey>/`` tiles.
+
+    Prefer :func:`build_index_lookup_from_zarr` for large surveys; this
+    dict form costs several hundred bytes per entry.
+    """
+    return build_index_lookup_from_zarr(
+        lake_root, survey_name, kind=kind, show_progress=show_progress,
+    ).to_dict()
+
+
+def build_index_lookup_from_zarr(
+    lake_root: Path | str,
+    survey_name: str,
+    kind: IndexKind = "spectrum",
+    *,
+    show_progress: bool = False,
+) -> IndexLookup:
+    """Array form of :func:`build_index_map_from_zarr`.
+
+    Tiles are read in sorted path order; a source ID present in several tiles
+    resolves to the last one read (same rule as the dict form), and the number
+    of such duplicates is logged.
     """
     import zarr
 
@@ -663,11 +804,14 @@ def build_index_map_from_zarr(
     if not zarr_root.exists():
         raise FileNotFoundError(f"No {kind} tiles found at {zarr_root}")
 
-    index_map: dict[int, tuple[int, int]] = {}
     tile_paths = sorted(zarr_root.rglob("Npix=*.zarr"))
     if not tile_paths:
         log.warning("No Zarr tiles found under %s", zarr_root)
-        return index_map
+        return IndexLookup.empty()
+
+    key_chunks: list[np.ndarray] = []
+    npix_chunks: list[np.ndarray] = []
+    local_chunks: list[np.ndarray] = []
 
     tiles_iter: Any = tile_paths
     if show_progress:
@@ -687,17 +831,30 @@ def build_index_map_from_zarr(
             if LAKE_JOIN_ID_COLUMN not in root:
                 continue
             zarr_npix = _npix_from_tile_name(tile_path.name)
-            sids = zarr_join_array(root)[:]
-            for local_i, sid in enumerate(sids.tolist()):
-                index_map[normalize_object_id(sid)] = (zarr_npix, local_i)
+            sids = _normalize_id_array(np.asarray(zarr_join_array(root)[:]).ravel())
         except Exception as exc:
             log.warning("Could not read tile %s: %s", tile_path.name, exc)
+            continue
+        key_chunks.append(sids)
+        npix_chunks.append(np.full(sids.shape[0], zarr_npix, dtype=np.int64))
+        local_chunks.append(np.arange(sids.shape[0], dtype=np.int64))
 
-    log.info(
-        "Built index_map with %d entries from %d %s tile(s) for survey=%r",
-        len(index_map), len(tile_paths), kind, survey_name,
+    if not key_chunks:
+        return IndexLookup.empty()
+    n_rows = sum(c.shape[0] for c in key_chunks)
+    lookup = IndexLookup.from_arrays(
+        np.concatenate(key_chunks), np.concatenate(npix_chunks), np.concatenate(local_chunks),
     )
-    return index_map
+    if n_rows != len(lookup):
+        log.warning(
+            "%d duplicate source ID(s) across %s tiles for survey=%r; last tile read wins",
+            n_rows - len(lookup), kind, survey_name,
+        )
+    log.info(
+        "Built index lookup with %d entries from %d %s tile(s) for survey=%r",
+        len(lookup), len(tile_paths), kind, survey_name,
+    )
+    return lookup
 
 
 # ---------------------------------------------------------------------------

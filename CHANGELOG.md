@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Catalog index rebuild** (`dl-rebuild-catalog-indices` and batch `--update-catalog`) builds the spectrum/cutout `_source_id` set once per run instead of once per catalog tile.
+- **Catalog index rebuild** (`dl-rebuild-catalog-indices` and batch `--update-catalog`) no longer rebuilds the full spectrum/cutout `_source_id` set for every catalog tile (about 12.7 s/tile on DESI DR1, about 65 h for 18k tiles).
+- **Batch `--update-catalog`** (`dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`, `dl-ingest-*-from-list --n-workers`) patches the catalog with the run's `--n-workers` and shows a progress bar; it was always serial and silent.
+
+### Changed
+
+- **Catalog index rebuild internals**: the Zarr index map is held as sorted int64 arrays (`IndexLookup`, 24 bytes per spectrum) instead of a dict of tuples; each catalog tile is matched with one vectorised lookup instead of per-row Python loops. With `--n-workers > 1` the map is memory-mapped by workers instead of pickled into each one, and at most `4 × n_workers` tiles are queued at a time. `_metadata` regeneration reads tile footers on a 16-thread pool. Logs report time per phase (`zarr-scan`, `catalog-patch`, `metadata`) and warn about source IDs present in more than one Zarr tile.
 
 ### Added
 

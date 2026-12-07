@@ -739,35 +739,68 @@ class TestCutoutFileListParallelPatch:
         assert all(v >= 0 for v in merged.column("_cutout_index").to_pylist())
 
 
-class TestPatchCatalogParquetFileIdSet:
-    def test_precomputed_source_id_set_matches_implicit(self, tmp_path: Path) -> None:
-        """Hoisted ``source_id_set`` must match building the set inside the patcher."""
-        from data_lake.ingest.update_catalog_indices import _patch_catalog_parquet_file
+class TestIndexLookup:
+    _KW = dict(sid_col="_source_id", index_col="_spectrum_index", npix_col="_spectrum_npix")
 
-        tile_a = tmp_path / "Npix=1.parquet"
-        tile_b = tmp_path / "Npix=1_copy.parquet"
-        table = pa.table({
-            "_source_id": pa.array([10, 20, 30], type=pa.int64()),
-            "_spectrum_index": pa.array([-1, 5, -1], type=pa.int64()),
-            "_spectrum_npix": pa.array([-1, 9, -1], type=pa.int64()),
-        })
-        pq.write_table(table, tile_a)
-        pq.write_table(table, tile_b)
+    @staticmethod
+    def _tile(path: Path) -> Path:
+        pq.write_table(pa.table({
+            "_source_id": pa.array([10, 20, None, 30, 10], type=pa.int64()),
+            "_spectrum_index": pa.array([-1, 5, 7, -1, -1], type=pa.int64()),
+            "_spectrum_npix": pa.array([-1, 9, 9, -1, -1], type=pa.int64()),
+        }), path)
+        return path
+
+    def test_lookup_matches_dict_with_reset(self, tmp_path: Path) -> None:
+        from data_lake.ingest.update_catalog_indices import (
+            IndexLookup,
+            _patch_catalog_parquet_file,
+        )
 
         index_map = {10: (3, 0), 30: (3, 1)}
-        kwargs = dict(
-            sid_col="_source_id",
-            index_col="_spectrum_index",
-            npix_col="_spectrum_npix",
-            reset_unmatched=True,
-        )
-        assert _patch_catalog_parquet_file(tile_a, index_map, **kwargs)
+        a = self._tile(tmp_path / "Npix=1.parquet")
+        b = self._tile(tmp_path / "Npix=2.parquet")
+        assert _patch_catalog_parquet_file(a, index_map, reset_unmatched=True, **self._KW)
         assert _patch_catalog_parquet_file(
-            tile_b, index_map, source_id_set=set(index_map), **kwargs,
+            b, IndexLookup.from_mapping(index_map), reset_unmatched=True, **self._KW,
         )
-        a = pq.ParquetFile(tile_a).read()
-        b = pq.ParquetFile(tile_b).read()
-        assert a.column("_spectrum_index").to_pylist() == [0, -1, 1]
-        assert a.column("_spectrum_npix").to_pylist() == [3, -1, 3]
-        assert a.column("_spectrum_index").to_pylist() == b.column("_spectrum_index").to_pylist()
-        assert a.column("_spectrum_npix").to_pylist() == b.column("_spectrum_npix").to_pylist()
+        ta, tb = pq.ParquetFile(a).read(), pq.ParquetFile(b).read()
+        assert ta.column("_spectrum_index").to_pylist() == [0, -1, -1, 1, 0]
+        assert ta.column("_spectrum_npix").to_pylist() == [3, -1, -1, 3, 3]
+        assert ta.equals(tb)
+
+    def test_no_reset_keeps_unmatched_rows(self, tmp_path: Path) -> None:
+        from data_lake.ingest.update_catalog_indices import _patch_catalog_parquet_file
+
+        tile = self._tile(tmp_path / "Npix=1.parquet")
+        assert _patch_catalog_parquet_file(tile, {30: (4, 2)}, **self._KW)
+        t = pq.ParquetFile(tile).read()
+        assert t.column("_spectrum_index").to_pylist() == [-1, 5, 7, 2, -1]
+        assert t.column("_spectrum_npix").to_pylist() == [-1, 9, 9, 4, -1]
+        assert not _patch_catalog_parquet_file(tile, {99: (1, 1)}, **self._KW)
+
+    def test_duplicates_last_wins_and_roundtrip(self, tmp_path: Path) -> None:
+        import numpy as np
+
+        from data_lake.ingest.update_catalog_indices import IndexLookup
+
+        lk = IndexLookup.from_arrays(
+            np.array([5, 1, 5, 3]), np.array([10, 11, 12, 13]), np.array([0, 1, 2, 3]),
+        )
+        assert lk.to_dict() == {1: (11, 1), 3: (13, 3), 5: (12, 2)}
+        lk.save(tmp_path)
+        loaded = IndexLookup.load(tmp_path, mmap=True)
+        assert loaded.to_dict() == lk.to_dict()
+        hit, pos = loaded.match(np.array([3, 4, 99, 5]), np.array([True, True, True, False]))
+        assert hit.tolist() == [True, False, False, False]
+        assert int(loaded.local[pos[0]]) == 3
+
+    def test_empty_lookup(self) -> None:
+        import numpy as np
+
+        from data_lake.ingest.update_catalog_indices import IndexLookup
+
+        lk = IndexLookup.from_mapping({})
+        assert len(lk) == 0
+        hit, _ = lk.match(np.array([1, 2]), np.array([True, True]))
+        assert not hit.any()

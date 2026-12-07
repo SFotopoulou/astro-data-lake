@@ -2592,19 +2592,34 @@ def _write_tile_for_mode(
     return _write_catalog_parquet_tile(merged, out_file, parquet_options)
 
 
-def _scan_valid_parquet_tiles(catalog_root: Path) -> list[tuple[Path, pq.FileMetaData]]:
+def _read_tile_footer(path: Path) -> pq.FileMetaData | None:
+    try:
+        if path.stat().st_size >= 8:
+            return pq.read_metadata(str(path))
+    except Exception:
+        pass
+    return None
+
+
+def _scan_valid_parquet_tiles(
+    catalog_root: Path, *, max_workers: int = 1,
+) -> list[tuple[Path, pq.FileMetaData]]:
     """Return ``(path, footer)`` for every readable ``Npix=*.parquet`` tile, sorted by path.
 
     One footer read per tile; corrupt or truncated tiles are skipped with a warning.
+    *max_workers* > 1 reads footers on a bounded thread pool (I/O-bound on
+    shared filesystems); output order is unchanged.
     """
+    paths = sorted(catalog_root.rglob("Npix=*.parquet"))
+    if max_workers > 1 and len(paths) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(paths))) as pool:
+            metas = list(pool.map(_read_tile_footer, paths))
+    else:
+        metas = [_read_tile_footer(p) for p in paths]
     valid: list[tuple[Path, pq.FileMetaData]] = []
-    for path in sorted(catalog_root.rglob("Npix=*.parquet")):
-        meta: pq.FileMetaData | None = None
-        try:
-            if path.stat().st_size >= 8:
-                meta = pq.read_metadata(str(path))
-        except Exception:
-            meta = None
+    for path, meta in zip(paths, metas):
         if meta is None:
             log.warning("Skipping corrupt/incomplete tile for metadata: %s", path)
             continue
@@ -2654,10 +2669,12 @@ def write_common_metadata(catalog_root: Path | str, schema: pa.Schema) -> Path:
     return out
 
 
-def _regenerate_metadata_from_all_tiles(catalog_root: Path) -> pa.Schema | None:
+def _regenerate_metadata_from_all_tiles(
+    catalog_root: Path, *, max_workers: int = 1,
+) -> pa.Schema | None:
     """Rebuild ``_metadata`` and ``_common_metadata`` from every tile under *catalog_root*."""
     tiles = _reconcile_scanned_tile_dtypes(
-        catalog_root, _scan_valid_parquet_tiles(catalog_root),
+        catalog_root, _scan_valid_parquet_tiles(catalog_root, max_workers=max_workers),
     )
     return _write_catalog_metadata_files(catalog_root, tiles)
 

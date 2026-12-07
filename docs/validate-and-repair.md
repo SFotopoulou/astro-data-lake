@@ -77,6 +77,9 @@ catalog tile in a single pass. Parallelise the catalog patch with
 dl-rebuild-catalog-indices --survey SDSS_DR17 --kind spectrum --n-workers 8
 ```
 
+Batch ingests with `--update-catalog` run the same rebuild after ingest, using
+the run's `--n-workers`.
+
 Override the partitioning only when needed: `--healpix-order 1` (must match the
 catalog's `healpix_order`).
 
@@ -114,10 +117,15 @@ dl-validate-catalog-spectra-link --survey SDSS_DR17 -q --max-tiles 50 --sample 2
 `--n-workers` defaults to 1 (serial); `$(nproc) - 1` is a good starting value
 for large surveys.
 
-**Memory with `--n-workers`.** The catalog link index is built once in the main
-process and handed to each worker through the process-pool initializer
-(`dl-rebuild-catalog-indices --n-workers` does the same with its source-ID
-map). These commands do not choose a process start method, so Python's
+**Memory with `--n-workers`.** `dl-rebuild-catalog-indices` holds its source-ID
+map as sorted int64 arrays (24 bytes per spectrum, about 0.5 GB for 20 million)
+and, with `--n-workers > 1`, writes them to a temporary directory that every
+worker memory-maps, so RAM does not grow with the worker count. Set `TMPDIR`
+to node-local storage if `/tmp` is small. The log reports the time for each
+phase (`zarr-scan`, `catalog-patch`, `metadata`).
+
+The validator's catalog link index is built once in the main process and
+handed to each worker through the process-pool initializer. The validator does not choose a process start method, so Python's
 platform default applies. With `fork` (the Linux default up to Python 3.13)
 workers start from a copy-on-write image of the parent. With `spawn` (macOS)
 or `forkserver` (the Linux default from Python 3.14), each worker receives its

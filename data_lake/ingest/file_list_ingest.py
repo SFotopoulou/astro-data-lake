@@ -543,6 +543,8 @@ try:
                         survey_name=survey_name,
                         kind="cutout",
                         healpix_order=n,
+                        n_workers=n_workers,
+                        show_progress=show_progress and not quiet,
                     )
                     click.echo(f"Patched _cutout_index in {n_modified} catalog tile(s).")
                 except FileNotFoundError:
@@ -852,6 +854,8 @@ try:
                         survey_name=survey_name,
                         kind="spectrum",
                         healpix_order=n,
+                        n_workers=n_workers,
+                        show_progress=show_progress and not quiet,
                     )
                     click.echo(f"Patched _spectrum_index in {n_modified} catalog tile(s).")
                 except FileNotFoundError:
