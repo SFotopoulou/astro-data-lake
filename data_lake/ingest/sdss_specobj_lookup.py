@@ -7,7 +7,8 @@ see :func:`build_fiber_to_source_id_from_triplet`.  This matches catalog ingest
 when ``--link-id-col PLATE,MJD,FIBERID`` is used (no catalog tile scan required).
 
 Legacy modes join on **PLATE, MJD, FIBERID** against a sidecar Parquet/CSV
-(``--specobj-lookup``) or a full lake catalog scan (``--specobj-lookup-from-catalog``),
+(``--specobj-lookup``) or the lake catalog (``--specobj-lookup-from-catalog``; join columns read once
+per process and cached),
 or synthesize the CAS integer specObjID from header metadata
 (``--specobj-lookup-from-plate``).
 """
@@ -27,7 +28,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from data_lake.ingest.fits_to_parquet import normalize_object_id
+from data_lake.ingest.fits_to_parquet import (
+    normalize_object_id,
+    storage_int64_from_uint64_array,
+)
 
 log = logging.getLogger(__name__)
 
@@ -108,12 +112,14 @@ def _filter_sidecar_table(
                 f"lookup_survey={lookup_survey!r} does not match ingest survey_name={survey_name!r}"
             )
     else:
-        survey_vals = table.column(survey_col).to_pylist()
-        if not all(str(v) == survey_name for v in survey_vals):
-            mask = pc.equal(
+        mask = pc.fill_null(
+            pc.equal(
                 table.column(survey_col).cast(pa.string()),
                 pa.scalar(survey_name, type=pa.string()),
-            )
+            ),
+            False,
+        )
+        if not pc.all(mask).as_py():
             table = table.filter(mask)
 
     plate_col = _resolve_column(names, _PLATE_COL_ALIASES)
@@ -330,6 +336,151 @@ class CatalogLookupProbe:
         }
 
 
+@dataclass(frozen=True)
+class _CatalogSpecObjIndex:
+    """PLATE/MJD/FIBERID/ID columns of a whole catalog, sorted by (PLATE, MJD).
+
+    The sort is stable, so within one plate–MJD rows keep catalog order
+    (sorted tile path, then row): "keep first" on duplicate fibers matches a
+    tile-by-tile scan.  ``valid`` is False where FIBERID or the ID is null.
+    """
+
+    tile_count: int
+    sample_schema: tuple[str, ...]
+    plate_col: str | None
+    mjd_col: str | None
+    fiber_col: str | None
+    id_col: str | None
+    plates: np.ndarray
+    mjds: np.ndarray
+    fibers: np.ndarray
+    ids: np.ndarray
+    valid: np.ndarray
+    error: str | None = None
+
+
+def _valid_mask(column: pa.ChunkedArray) -> np.ndarray:
+    return np.asarray(column.is_valid().to_numpy(zero_copy_only=False), dtype=bool)
+
+
+def _int64_with_valid(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
+    valid = _valid_mask(column)
+    vals = np.asarray(
+        column.cast(pa.int64()).fill_null(0).to_numpy(zero_copy_only=False), dtype=np.int64,
+    )
+    return vals, valid
+
+
+def _ids_as_int64(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
+    if pa.types.is_unsigned_integer(column.type):
+        valid = _valid_mask(column)
+        vals = storage_int64_from_uint64_array(
+            column.cast(pa.uint64()).fill_null(0).to_numpy(zero_copy_only=False),
+        )
+        return vals, valid
+    if pa.types.is_integer(column.type):
+        return _int64_with_valid(column)
+    py = column.to_pylist()
+    valid = np.fromiter((v is not None for v in py), dtype=bool, count=len(py))
+    vals = np.fromiter(
+        (normalize_object_id(v) if v is not None else 0 for v in py), dtype=np.int64, count=len(py),
+    )
+    return vals, valid
+
+
+def _catalog_index_stamp(catalog_dir: Path) -> tuple[float, float]:
+    """Cache key: catalog ingest rewrites ``catalog_info.json`` / ``_metadata`` on every change.
+
+    Two ``stat`` calls instead of listing every tile, which on a shared
+    filesystem would cost about as much as the scan the cache avoids.
+    """
+    out: list[float] = []
+    for name in ("catalog_info.json", "_metadata"):
+        try:
+            out.append((catalog_dir / name).stat().st_mtime)
+        except OSError:
+            out.append(-1.0)
+    return out[0], out[1]
+
+
+def _load_catalog_specobj_index(
+    catalog_dir: Path, catalog_id_col: str | None,
+) -> _CatalogSpecObjIndex:
+    return _load_catalog_specobj_index_cached(
+        str(catalog_dir.resolve()), catalog_id_col, _catalog_index_stamp(catalog_dir),
+    )
+
+
+@lru_cache(maxsize=2)
+def _load_catalog_specobj_index_cached(
+    catalog_dir_str: str, catalog_id_col: str | None, _stamp: tuple[float, float],
+) -> _CatalogSpecObjIndex:
+    """Read the four join columns from every tile once (one pass, 4 columns per tile)."""
+    import time
+
+    t0 = time.perf_counter()
+    catalog_dir = Path(catalog_dir_str)
+    empty = np.empty(0, dtype=np.int64)
+
+    def _fail(msg: str, **kw: Any) -> _CatalogSpecObjIndex:
+        fields: dict[str, Any] = dict(
+            tile_count=0, sample_schema=(), plate_col=None, mjd_col=None, fiber_col=None,
+            id_col=None, plates=empty, mjds=empty, fibers=empty, ids=empty,
+            valid=np.empty(0, dtype=bool),
+        )
+        fields.update(kw)
+        return _CatalogSpecObjIndex(error=msg, **fields)
+
+    tile_paths = sorted(catalog_dir.rglob("Npix=*.parquet"))
+    if not tile_paths:
+        return _fail(f"No Parquet tiles under {catalog_dir}")
+
+    names = pq.read_schema(str(tile_paths[0])).names
+    sample_schema = tuple(names[:40])
+    plate_col = _resolve_column(names, _PLATE_COL_ALIASES)
+    mjd_col = _resolve_column(names, _MJD_COL_ALIASES)
+    fiber_col = _resolve_column(names, _FIBER_COL_ALIASES)
+    meta: dict[str, Any] = dict(
+        tile_count=len(tile_paths), sample_schema=sample_schema,
+        plate_col=plate_col, mjd_col=mjd_col, fiber_col=fiber_col,
+    )
+    if not all((plate_col, mjd_col, fiber_col)):
+        return _fail(f"Missing plate/mjd/fiber join columns; sample schema: {names[:30]}", **meta)
+    try:
+        id_col = _resolve_spplate_catalog_id_column(names, catalog_dir, catalog_id_col)
+    except ValueError as exc:
+        return _fail(str(exc), **meta)
+    meta["id_col"] = id_col
+
+    cols = [plate_col, mjd_col, fiber_col, id_col]
+    parts: list[tuple[np.ndarray, ...]] = []
+    try:
+        for tile_path in tile_paths:
+            chunk = pq.ParquetFile(str(tile_path)).read(columns=cols)
+            plates, _ = _int64_with_valid(chunk.column(plate_col))
+            mjds, _ = _int64_with_valid(chunk.column(mjd_col))
+            fibers, fiber_ok = _int64_with_valid(chunk.column(fiber_col))
+            ids, id_ok = _ids_as_int64(chunk.column(id_col))
+            parts.append((plates, mjds, fibers, ids, fiber_ok & id_ok))
+    except Exception as exc:
+        return _fail(str(exc), **meta)
+
+    plates, mjds, fibers, ids, valid = (np.concatenate(c) for c in zip(*parts))
+    del parts
+    order = np.lexsort((mjds, plates))
+    index = _CatalogSpecObjIndex(
+        plates=plates[order], mjds=mjds[order], fibers=fibers[order],
+        ids=ids[order], valid=valid[order], **meta,
+    )
+    log.info(
+        "spPlate catalog lookup: indexed %d row(s) from %d tile(s) in %.1fs "
+        "(join on %r,%r,%r id from %r)",
+        len(order), len(tile_paths), time.perf_counter() - t0,
+        plate_col, mjd_col, fiber_col, id_col,
+    )
+    return index
+
+
 def probe_catalog_specobj_lookup(
     survey_name: str,
     plate: int,
@@ -338,88 +489,48 @@ def probe_catalog_specobj_lookup(
     catalog_root: Path | str,
     catalog_id_col: str | None = None,
 ) -> CatalogLookupProbe:
-    """Scan lake catalog tiles and return join stats (same logic as ingest)."""
+    """Look up one plate–MJD in the lake catalog and return join stats.
+
+    The catalog's join columns are read once per process and cached (see
+    :func:`_load_catalog_specobj_index`); later plates are binary searches.
+    """
     root = Path(catalog_root) / "catalogs" / survey_name
     probe = CatalogLookupProbe(catalog_dir=root)
     if not root.is_dir():
         probe.error = f"Catalog directory not found: {root}"
         return probe
 
-    tile_paths = sorted(root.rglob("Npix=*.parquet"))
-    probe.tile_count = len(tile_paths)
-    if not tile_paths:
-        probe.error = f"No Parquet tiles under {root}"
+    index = _load_catalog_specobj_index(root, catalog_id_col)
+    probe.tile_count = index.tile_count
+    probe.sample_schema = list(index.sample_schema)
+    probe.plate_col = index.plate_col
+    probe.mjd_col = index.mjd_col
+    probe.fiber_col = index.fiber_col
+    probe.id_col = index.id_col
+    if index.error is not None:
+        probe.error = index.error
         return probe
 
-    plate_col: str | None = None
-    mjd_col: str | None = None
-    fiber_col: str | None = None
-    id_col: str | None = None
-    mjds_for_plate: set[int] = set()
+    lo, hi = np.searchsorted(index.plates, [int(plate), int(plate) + 1])
+    probe.n_plate_rows = int(hi - lo)
+    plate_mjds = index.mjds[lo:hi]
+    probe.mjds_for_plate = np.unique(plate_mjds).tolist()
+    m_lo, m_hi = np.searchsorted(plate_mjds, [int(mjd), int(mjd) + 1])
+    probe.n_plate_mjd_rows = int(m_hi - m_lo)
+    sel = slice(lo + m_lo, lo + m_hi)
+    for fid, sid, ok in zip(
+        index.fibers[sel].tolist(), index.ids[sel].tolist(), index.valid[sel].tolist(),
+    ):
+        if not ok:
+            continue
+        if fid in probe.fiber_map:
+            log.warning("Duplicate FIBERID %d in catalog lookup (keeping first)", fid)
+            continue
+        probe.fiber_map[fid] = sid
 
-    try:
-        for tile_path in tile_paths:
-            schema = pq.read_schema(str(tile_path))
-            names = schema.names
-            if not probe.sample_schema:
-                probe.sample_schema = list(names[:40])
-            if plate_col is None:
-                plate_col = _resolve_column(names, _PLATE_COL_ALIASES)
-                mjd_col = _resolve_column(names, _MJD_COL_ALIASES)
-                fiber_col = _resolve_column(names, _FIBER_COL_ALIASES)
-                probe.plate_col = plate_col
-                probe.mjd_col = mjd_col
-                probe.fiber_col = fiber_col
-                if not all((plate_col, mjd_col, fiber_col)):
-                    probe.error = (
-                        "Missing plate/mjd/fiber join columns; "
-                        f"sample schema: {names[:30]}"
-                    )
-                    return probe
-                try:
-                    id_col = _resolve_spplate_catalog_id_column(
-                        names, probe.catalog_dir, catalog_id_col,
-                    )
-                except ValueError as exc:
-                    probe.error = str(exc)
-                    return probe
-                probe.id_col = id_col
-                log.info(
-                    "spPlate catalog lookup: survey=%s join on %r,%r,%r id from %r",
-                    survey_name,
-                    plate_col,
-                    mjd_col,
-                    fiber_col,
-                    id_col,
-                )
-
-            cols = [plate_col, mjd_col, fiber_col, id_col]  # type: ignore[list-item]
-            chunk = pq.read_table(str(tile_path), columns=cols)
-            plates = _column_as_int64_numpy(chunk.column(plate_col))
-            mjds = _column_as_int64_numpy(chunk.column(mjd_col))
-            plate_sel = plates == int(plate)
-            if not np.any(plate_sel):
-                continue
-            probe.n_plate_rows += int(np.count_nonzero(plate_sel))
-            mjds_for_plate.update(int(x) for x in mjds[plate_sel].tolist())
-            sel = plate_sel & (mjds == int(mjd))
-            if not np.any(sel):
-                continue
-            probe.n_plate_mjd_rows += int(np.count_nonzero(sel))
-            sub = chunk.filter(pa.array(sel))
-            partial = _table_to_fiber_map(sub, id_col)  # type: ignore[arg-type]
-            for fid, sid in partial.items():
-                if fid in probe.fiber_map:
-                    log.warning(
-                        "Duplicate FIBERID %d across catalog tiles (keeping first)", fid,
-                    )
-                    continue
-                probe.fiber_map[fid] = sid
-    except Exception as exc:
-        probe.error = str(exc)
-        return probe
-
-    probe.mjds_for_plate = sorted(mjds_for_plate)
+    plate_col, mjd_col, fiber_col, id_col = (
+        index.plate_col, index.mjd_col, index.fiber_col, index.id_col,
+    )
     if not probe.fiber_map and probe.error is None:
         assert plate_col and mjd_col and fiber_col and id_col
         _warn_catalog_lookup_miss(

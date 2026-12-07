@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Catalog index rebuild** (`dl-rebuild-catalog-indices` and batch `--update-catalog`) no longer rebuilds the full spectrum/cutout `_source_id` set for every catalog tile (about 12.7 s/tile on DESI DR1, about 65 h for 18k tiles).
+- **spPlate `--specobj-lookup-from-catalog`** (`dl-ingest-spectra`, `dl-ingest-spectra-from-list`, `dl-debug-specobj-lookup`) reads the catalog's plate, MJD, fiber and ID columns once per process into a sorted index, invalidated when `catalog_info.json` or `_metadata` changes. Before, it rescanned every catalog tile for each plate (about 10× faster at 2,000 tiles and 50 plates, same fiber maps).
+- **spPlate `--specobj-lookup` sidecar** no longer converts the whole survey column to a Python list for every plate.
 - **Batch `--update-catalog`** (`dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`, `dl-ingest-*-from-list --n-workers`) patches the catalog with the run's `--n-workers` and shows a progress bar; it was always serial and silent.
 
 ### Changed

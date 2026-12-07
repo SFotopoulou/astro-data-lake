@@ -157,7 +157,10 @@ column, so ingest maps each `FIBERID` to a `_source_id` in one of three ways. Us
 2. **Sidecar or catalog join (legacy).** Joins on `(survey,) PLATE, MJD, FIBERID` against a
    sidecar file (`--specobj-lookup`) or the lake catalog (`--specobj-lookup-from-catalog`).
    The ID is taken from `source_id`, `specobjid` or `TARGETID`, or from `--link-id-col`; the
-   photometric `objid` is never used unless you name it explicitly.
+   photometric `objid` is never used unless you name it explicitly. With the catalog join, each
+   process reads the catalog's plate, MJD, fiber and ID columns once, about 32 bytes per catalog
+   row, then looks up each plate from that in-memory index. The index is rebuilt when
+   `catalog_info.json` or `_metadata` changes.
 3. **Plate header synthesis (legacy).** Synthesizes the CAS `specObjID` from plate, MJD and
    fiber (`--specobj-lookup-from-plate`). DR7 and DR8+ use different 64-bit layouts; choose
    with `--specobj-id-layout auto|dr7|dr8plus`.
@@ -209,7 +212,7 @@ dl-ingest-spectra spPlate-287-52251.fits --survey sdss_dr7 \
 dl-ingest-spectra spPlate-1960-53289.fits --survey sdss_dr17 \
   --fmt sdss_spplate --specobj-lookup /path/to/specobj_lookup.parquet
 
-# Legacy: lake catalog scan — join on plate/mjd/fiber (slow for large catalogs)
+# Legacy: lake catalog join on plate/mjd/fiber (catalog read once per process)
 dl-ingest-spectra spPlate-1960-53289.fits --survey sdss_dr17 \
   --fmt sdss_spplate --specobj-lookup-from-catalog
 ```
