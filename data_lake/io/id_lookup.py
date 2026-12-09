@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from data_lake.io.catalog import CatalogAccessor
 
 log = logging.getLogger(__name__)
@@ -30,6 +32,26 @@ log = logging.getLogger(__name__)
 ModalityKind = Literal["spectrum", "cutout"]
 TileScanPolicy = Literal["auto", "always", "never"]
 TILE_SCAN_POLICIES: tuple[str, ...] = ("auto", "always", "never")
+
+
+def sorted_id_mask(sorted_ids: np.ndarray, values: "pa.Array | pa.ChunkedArray") -> np.ndarray:
+    """Boolean mask of *values* present in *sorted_ids* (sorted, unique int64); nulls are False.
+
+    ``O(n log N)`` per call with no per-call hash build, so one ID array can be
+    shared across every tile of a scan.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    arr = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    n = len(arr)
+    if n == 0 or sorted_ids.size == 0:
+        return np.zeros(n, dtype=bool)
+    valid = arr.is_valid().to_numpy(zero_copy_only=False)
+    vals = pc.cast(pc.fill_null(arr, 0), pa.int64()).to_numpy(zero_copy_only=False)
+    pos = np.searchsorted(sorted_ids, vals)
+    np.minimum(pos, sorted_ids.size - 1, out=pos)
+    return (sorted_ids[pos] == vals) & valid
 
 
 def _index_columns(kind: ModalityKind, healpix_order: int) -> tuple[str, str, str]:

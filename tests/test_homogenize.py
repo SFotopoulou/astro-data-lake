@@ -15,7 +15,7 @@ import pytest
 from data_lake.discovery.areas import make_area, save_area
 from data_lake.discovery.region import Region
 from data_lake.discovery import tile_index as ti
-from data_lake.discovery.selection import selection_from_region
+from data_lake.discovery.selection import BaseSelection, selection_from_region
 from data_lake.homogenize.engine import (
     _homogenize_source_columns,
     _iter_tile_results,
@@ -404,6 +404,27 @@ class TestHomogenizeCatalog:
         )
         assert result.n_tiles_written == len(npix_list)
         assert result.n_rows == 2 * len(npix_list)
+
+    def test_id_selection_filters_rows(self, tmp_path: Path) -> None:
+        lake = tmp_path / "lake"
+        healpix_order = 5
+        for npix in (0, 1):
+            _write_wise_tile(lake, healpix_order, npix, w1=10.0)
+        ti.write_tile_index(lake, "ALLWISE", "catalog")
+        sel = BaseSelection(
+            base_survey="ALLWISE", healpix_order=healpix_order,
+            npix={0, 1}, source_ids=[2, 2, 99],
+        )
+        result = homogenize_catalog(
+            lake, "ALLWISE", "phot_ab_v1", sel, materialize_as="ALLWISE_ab_ids",
+        )
+        assert result.n_rows == 2
+        for npix in (0, 1):
+            tile = pq.read_table(
+                lake / "products" / "ALLWISE_ab_ids" / healpix_dir(healpix_order, npix)
+                / f"Npix={npix}.parquet"
+            )
+            assert tile.column(LAKE_JOIN_ID_COLUMN).to_pylist() == [2]
 
 
 class TestIterTileResults:

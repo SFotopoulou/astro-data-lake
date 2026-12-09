@@ -12,12 +12,15 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+
 
 from data_lake.discovery.selection import BaseSelection
 from data_lake.homogenize.product import resolve_rules_for_product
 from data_lake.homogenize.registry import load_transform
+from data_lake.io.id_lookup import sorted_id_mask
 from data_lake.homogenize.transforms import (
     RuleResolution,
     TransformRule,
@@ -341,6 +344,13 @@ def _write_homogenized_tiles(
     return n_tiles, n_rows, lineage
 
 
+def _sorted_selection_ids(selection: BaseSelection) -> np.ndarray | None:
+    """Sorted unique selection IDs, built once and shared by every tile filter."""
+    if selection.source_ids is None:
+        return None
+    return np.unique(np.asarray(selection.source_ids, dtype=np.int64))
+
+
 def _homogenize_tile(
     npix: int,
     *,
@@ -350,7 +360,7 @@ def _homogenize_tile(
     rules: Sequence[TransformRule],
     ra_col: str,
     dec_col: str,
-    selection_ids: set[int] | None,
+    selection_ids: np.ndarray | None,
     passthrough: Sequence[str],
     keep_native: bool = False,
 ) -> tuple[int, pa.Table | None, list[dict[str, Any]]]:
@@ -376,12 +386,13 @@ def _homogenize_tile(
         )
         columns = [c for c in want if c in available]
         table = pq.read_table(tile_path, columns=columns)
-    df = pl.from_arrow(table)
     if selection_ids is not None:
-        if LAKE_JOIN_ID_COLUMN in df.columns:
-            df = df.filter(pl.col(LAKE_JOIN_ID_COLUMN).is_in(list(selection_ids)))
-        if df.is_empty():
+        if LAKE_JOIN_ID_COLUMN in table.column_names:
+            mask = sorted_id_mask(selection_ids, table.column(LAKE_JOIN_ID_COLUMN))
+            table = table.filter(pa.array(mask))
+        if table.num_rows == 0:
             return 0, None, []
+    df = pl.from_arrow(table)
 
     transformed, lineage = apply_rules_to_frame(df, rules)
     hp_col = f"_healpix_order{healpix_order}"
@@ -512,7 +523,7 @@ def homogenize_catalog(
     from data_lake.schema_registry import catalog_write_root
     healpix_order = selection.healpix_order
     npix_list = sorted(selection.npix)
-    selection_ids = set(selection.source_ids) if selection.source_ids is not None else None
+    selection_ids = _sorted_selection_ids(selection)
 
     out_root = catalog_write_root(lake_root, materialize_as)
     if out_root.exists() and not overwrite and not check_only:
@@ -651,7 +662,7 @@ def homogenize_product(
     from data_lake.schema_registry import catalog_write_root as _cwr
     healpix_order = selection.healpix_order
     npix_list = sorted(selection.npix)
-    selection_ids = set(selection.source_ids) if selection.source_ids is not None else None
+    selection_ids = _sorted_selection_ids(selection)
     out_root = _cwr(lake_root, materialize_as)
     if out_root.exists() and not overwrite and not check_only:
         raise FileExistsError(

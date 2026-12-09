@@ -478,15 +478,9 @@ class _SortedIdFilter:
     ids: np.ndarray
 
     def mask(self, values: "pa.Array | pa.ChunkedArray") -> np.ndarray:
-        arr = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
-        n = len(arr)
-        if n == 0 or self.ids.size == 0:
-            return np.zeros(n, dtype=bool)
-        valid = arr.is_valid().to_numpy(zero_copy_only=False)
-        vals = pc.cast(pc.fill_null(arr, 0), pa.int64()).to_numpy(zero_copy_only=False)
-        pos = np.searchsorted(self.ids, vals)
-        np.minimum(pos, self.ids.size - 1, out=pos)
-        return (self.ids[pos] == vals) & valid
+        from data_lake.io.id_lookup import sorted_id_mask
+
+        return sorted_id_mask(self.ids, values)
 
 
 def _sorted_id_filter(

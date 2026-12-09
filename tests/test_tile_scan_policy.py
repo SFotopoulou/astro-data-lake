@@ -14,7 +14,7 @@ import pytest
 from data_lake.ingest.fits_to_parquet import healpix_dir
 from data_lake.io.catalog import CatalogAccessor
 from data_lake.io.cutouts import CutoutAccessor
-from data_lake.io.id_lookup import catalog_links_modality
+from data_lake.io.id_lookup import catalog_links_modality, sorted_id_mask
 from data_lake.io.spectra import SpectrumAccessor
 
 from synthetic_lake_helpers import HEALPIX_ORDER, SURVEY, ingest_synthetic_spectrum_lake
@@ -165,3 +165,11 @@ class TestGatherCatalogAttachment:
             assert _enter_survey_catalog(stack, lake, "no_such_survey") is None
             cat = _enter_survey_catalog(stack, lake, SURVEY)
             assert catalog_links_modality(cat, "spectrum")
+
+
+def test_sorted_id_mask_handles_nulls_chunks_and_bounds() -> None:
+    ids = np.array([2, 5, 9], dtype=np.int64)
+    values = pa.chunked_array([[1, 2, None], [9, 10, 5]], type=pa.int64())
+    assert sorted_id_mask(ids, values).tolist() == [False, True, False, True, False, True]
+    assert sorted_id_mask(np.array([], dtype=np.int64), values).tolist() == [False] * 6
+    assert sorted_id_mask(ids, pa.array([], type=pa.int64())).size == 0
