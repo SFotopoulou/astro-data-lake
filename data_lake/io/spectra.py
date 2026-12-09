@@ -422,12 +422,7 @@ class SpectrumAccessor:
                 return npix, idx_map[source_id]
 
         # Scan unvisited tiles
-        for tile_path in self._spectra_root.rglob("*.zarr"):
-            npix_str = tile_path.stem.split("=")[-1]
-            try:
-                npix = int(npix_str)
-            except ValueError:
-                continue
+        for npix in self.available_tiles():
             if npix in self._tile_indices:
                 continue
             idx_map = self._get_tile_index(npix)
@@ -1728,13 +1723,10 @@ class SpectrumAccessor:
 
     def available_tiles(self) -> list[int]:
         """Return sorted list of HEALPix pixel indices that have spectrum data."""
-        tiles = []
-        for p in self._spectra_root.rglob("*.zarr"):
-            try:
-                tiles.append(int(p.stem.split("=")[-1]))
-            except ValueError:
-                pass
-        return sorted(tiles)
+        from data_lake.tile_walk import iter_tile_paths, tile_npix
+
+        npix = (tile_npix(p) for p in iter_tile_paths(self._spectra_root, ".zarr"))
+        return sorted(n for n in npix if n is not None)
 
     @property
     def info(self) -> dict:

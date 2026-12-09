@@ -109,7 +109,9 @@ def iter_modality_surveys(layer_root: Path, info_name: str) -> Iterator[tuple[st
 
 
 def _iter_zarr_tiles(survey_root: Path) -> Iterator[Path]:
-    yield from sorted(survey_root.rglob("Npix=*.zarr"))
+    from data_lake.tile_walk import iter_tile_paths
+
+    yield from iter_tile_paths(survey_root, ".zarr")
 
 
 def _zarr_tile_n_sources(tile_path: Path) -> int | None:

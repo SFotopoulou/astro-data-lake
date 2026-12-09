@@ -73,11 +73,11 @@ def _read_healpix_order(survey_root: Path, modality: str) -> int:
 
 
 def _scan_npix(survey_root: Path, modality: str) -> list[int]:
-    suffix = _MODALITY_CONFIG[modality][2]
+    from data_lake.tile_walk import iter_tile_paths
+
+    suffix = _MODALITY_CONFIG[modality][2].removeprefix("Npix=*")
     npix: set[int] = set()
-    if not survey_root.is_dir():
-        return []
-    for path in survey_root.rglob(suffix):
+    for path in iter_tile_paths(survey_root, suffix):
         m = _NPIX_RE.search(path.name)
         if m:
             npix.add(int(m.group(1)))

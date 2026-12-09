@@ -89,7 +89,9 @@ class LinkValidationReport:
 # ---------------------------------------------------------------------------
 
 def _iter_spectrum_zarr_tiles(spectra_root: Path) -> Iterator[Path]:
-    yield from sorted(spectra_root.rglob("Npix=*.zarr"))
+    from data_lake.tile_walk import iter_tile_paths
+
+    yield from iter_tile_paths(spectra_root, ".zarr")
 
 
 def _npix_from_tile_name(name: str) -> int:

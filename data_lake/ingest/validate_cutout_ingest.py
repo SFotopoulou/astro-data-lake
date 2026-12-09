@@ -35,7 +35,9 @@ def _load_json(path: Path) -> Any:
 
 
 def _iter_cutout_tiles(survey_root: Path) -> Iterator[Path]:
-    yield from sorted(survey_root.rglob("Npix=*.zarr"))
+    from data_lake.tile_walk import iter_tile_paths
+
+    yield from iter_tile_paths(survey_root, ".zarr")
 
 
 def validate_cutout_info(survey_root: Path, rep: ValidationReport) -> dict[str, Any] | None:

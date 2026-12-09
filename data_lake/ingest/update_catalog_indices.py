@@ -804,7 +804,9 @@ def build_index_lookup_from_zarr(
     if not zarr_root.exists():
         raise FileNotFoundError(f"No {kind} tiles found at {zarr_root}")
 
-    tile_paths = sorted(zarr_root.rglob("Npix=*.zarr"))
+    from data_lake.tile_walk import iter_tile_paths
+
+    tile_paths = list(iter_tile_paths(zarr_root, ".zarr"))
     if not tile_paths:
         log.warning("No Zarr tiles found under %s", zarr_root)
         return IndexLookup.empty()

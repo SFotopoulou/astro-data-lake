@@ -325,12 +325,7 @@ class CutoutAccessor:
                 return npix, idx_map[source_id]
 
         # Scan on-disk tiles we haven't loaded yet
-        for tile_path in self._cutout_root.rglob("*.zarr"):
-            npix_str = tile_path.stem.split("=")[-1]
-            try:
-                npix = int(npix_str)
-            except ValueError:
-                continue
+        for npix in self.available_tiles():
             if npix in self._tile_indices:
                 continue
             idx_map = self._get_tile_index(npix)
@@ -463,13 +458,10 @@ class CutoutAccessor:
 
     def available_tiles(self) -> list[int]:
         """Return sorted list of HEALPix pixel indices with cutout data."""
-        tiles = []
-        for p in self._cutout_root.rglob("*.zarr"):
-            try:
-                tiles.append(int(p.stem.split("=")[-1]))
-            except ValueError:
-                pass
-        return sorted(tiles)
+        from data_lake.tile_walk import iter_tile_paths, tile_npix
+
+        npix = (tile_npix(p) for p in iter_tile_paths(self._cutout_root, ".zarr"))
+        return sorted(n for n in npix if n is not None)
 
     @property
     def info(self) -> dict:

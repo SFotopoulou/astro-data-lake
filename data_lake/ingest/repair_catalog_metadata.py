@@ -293,7 +293,9 @@ def check_zarr_join_arrays(survey_root: Path | str) -> JoinColumnCheckResult:
     import zarr
 
     survey_root = Path(survey_root)
-    tiles = list(survey_root.rglob("Npix=*.zarr"))
+    from data_lake.tile_walk import iter_tile_paths
+
+    tiles = list(iter_tile_paths(survey_root, ".zarr"))
     missing = 0
     for zp in tiles:
         root = zarr.open_group(
