@@ -1560,27 +1560,58 @@ def _csv_cell(value: object) -> str:
     return str(value)
 
 
+def _csv_ready(table: pa.Table) -> pa.Table:
+    """Render binary columns as UTF-8 text (DuckDB would write escaped blobs)."""
+    for i, field in enumerate(table.schema):
+        if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
+            col = pa.array(
+                [None if v is None else _csv_cell(v) for v in table.column(i).to_pylist()],
+                type=pa.string(),
+            )
+            table = table.set_column(i, pa.field(field.name, pa.string()), col)
+    return table
+
+
 def _write_chunks_to_csv(chunks: Iterable[pa.Table], output: Path) -> int:
-    import csv
+    """Stream *chunks* to CSV through DuckDB ``COPY`` (same formatting as the DuckDB engine).
+
+    Later chunks are cast to the first chunk's schema.  Writes nothing when
+    *chunks* is empty.
+    """
+    from data_lake.io.duckdb_limits import connect as connect_duckdb
+    from data_lake.io.duckdb_limits import extract_duckdb_limits
 
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         output.unlink()
 
-    n_rows = 0
-    wrote_header = False
-    with open(output, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        for chunk in chunks:
-            if not wrote_header:
-                writer.writerow(list(chunk.schema.names))
-                wrote_header = True
-            cols = [chunk.column(name).to_pylist() for name in chunk.schema.names]
-            for row in zip(*cols):
-                writer.writerow([_csv_cell(v) for v in row])
-            n_rows += chunk.num_rows
-    return n_rows
+    it = iter(chunks)
+    first = next(it, None)
+    if first is None:
+        output.touch()
+        return 0
+    first = _csv_ready(first)
+    schema = first.schema
+
+    def _batches() -> Iterator[pa.RecordBatch]:
+        yield from first.to_batches()
+        for chunk in it:
+            chunk = _csv_ready(chunk)
+            if not chunk.schema.equals(schema):
+                chunk = chunk.select(schema.names).cast(schema)
+            yield from chunk.to_batches()
+
+    reader = pa.RecordBatchReader.from_batches(schema, _batches())
+    con = connect_duckdb(":memory:", extract_duckdb_limits())
+    try:
+        con.register("csv_src", reader)
+        return int(con.execute(
+            "COPY (SELECT * FROM csv_src) TO $out (HEADER, DELIMITER ',')",
+            {"out": str(output.resolve())},
+        ).fetchone()[0])
+    finally:
+        con.close()
 
 
 def _write_chunks_to_parquet(
@@ -1670,22 +1701,13 @@ def write_catalog_extract_from_parquet(
         return n_rows
 
     if fmt == "csv":
-        import csv
-
-        output.parent.mkdir(parents=True, exist_ok=True)
-        if output.exists():
-            output.unlink()
-        wrote_header = False
-        with open(output, "w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh)
-            for batch in pf.iter_batches(batch_size=_FITS_STREAM_BATCH_ROWS):
-                chunk = pa.Table.from_batches([batch])
-                if not wrote_header:
-                    writer.writerow(list(chunk.schema.names))
-                    wrote_header = True
-                cols = [chunk.column(name).to_pylist() for name in chunk.schema.names]
-                for row in zip(*cols):
-                    writer.writerow([_csv_cell(v) for v in row])
+        _write_chunks_to_csv(
+            (
+                pa.Table.from_batches([batch])
+                for batch in pf.iter_batches(batch_size=_FITS_STREAM_BATCH_ROWS)
+            ),
+            output,
+        )
         return n_rows
 
     from astropy.table import vstack as vstack_tables
@@ -2266,14 +2288,7 @@ def write_catalog_extract(
         return
 
     if fmt == "csv":
-        import csv
-
-        with open(output, "w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(table.schema.names)
-            cols = [table.column(n).to_pylist() for n in table.schema.names]
-            for row in zip(*cols):
-                writer.writerow([_csv_cell(v) for v in row])
+        _write_chunks_to_csv([table], output)
         return
 
     astropy_tbl = _arrow_table_to_astropy(table)

@@ -1293,3 +1293,39 @@ class TestSortedIdFilter:
         values = np.concatenate([rng.choice(ids, 3_000), rng.integers(-(2**62), 2**62, 3_000)])
         got = self._filter(ids).mask(pa.array(values))
         assert np.array_equal(got, np.isin(values, ids))
+
+
+def test_write_chunks_to_csv_streams_and_formats(tmp_path: Path) -> None:
+    import pyarrow.csv as pacsv
+
+    from data_lake.export.catalog_extract import _write_chunks_to_csv
+
+    chunks = [
+        pa.table({
+            "id": pa.array([1, 2], type=pa.int64()),
+            "ra": pa.array([10.0, None], type=pa.float64()),
+            "name": pa.array(["a,b", 'q"t'], type=pa.string()),
+            "raw": pa.array([b"xy", None], type=pa.binary()),
+            "vec": pa.array([[1, 2], None], type=pa.list_(pa.int64())),
+        }),
+        pa.table({
+            "id": pa.array([3], type=pa.int32()),
+            "ra": pa.array([0.5], type=pa.float64()),
+            "name": pa.array([None], type=pa.string()),
+            "raw": pa.array([b"z"], type=pa.binary()),
+            "vec": pa.array([[]], type=pa.list_(pa.int64())),
+        }),
+    ]
+    out = tmp_path / "x.csv"
+    assert _write_chunks_to_csv(chunks, out) == 3
+    lines = out.read_text().splitlines()
+    assert lines[0] == "id,ra,name,raw,vec"
+    assert lines[1] == '1,10.0,"a,b",xy,"[1, 2]"'
+    assert lines[2] == '2,,"q""t",,'
+    back = pacsv.read_csv(out)
+    assert back.column("id").to_pylist() == [1, 2, 3]
+    assert back.column("name").to_pylist() == ["a,b", 'q"t', ""]
+
+    empty = tmp_path / "empty.csv"
+    assert _write_chunks_to_csv(iter(()), empty) == 0
+    assert empty.read_text() == ""
