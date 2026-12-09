@@ -701,52 +701,75 @@ def _dedup_table(
     table: pa.Table,
     on_duplicate_id: DuplicateIdMode,
 ) -> pa.Table:
-    """Remove duplicate ``_source_id`` rows according to *on_duplicate_id* policy."""
-    if "_source_id" not in table.schema.names:
+    """Remove duplicate ``_source_id`` rows according to *on_duplicate_id* policy.
+
+    ``skip`` keeps the first occurrence, ``last`` the last one, ``error`` raises.
+    Nulls count as one key.  Surviving rows keep their input order.
+    """
+    if "_source_id" not in table.schema.names or table.num_rows == 0:
         return table
+    sid_col = table.column("_source_id").combine_chunks()
+    if not pa.types.is_integer(sid_col.type):
+        return _dedup_table_python(table, sid_col, on_duplicate_id)
 
+    import numpy as np
+    import pyarrow.compute as pc
 
-    sid_col = table.column("_source_id")
-    # Build index: last occurrence wins (we reverse, dedup, reverse back)
-    # We sort by _source_id then pick first or last depending on policy.
-    n = len(table)
-    if n == 0:
-        return table
+    n = len(sid_col)
+    valid = sid_col.is_valid().to_numpy(zero_copy_only=False)
+    values = pc.fill_null(sid_col, 0).to_numpy(zero_copy_only=False)
+    valid_rows = np.flatnonzero(valid)
+    null_rows = np.flatnonzero(~valid)
 
-    if on_duplicate_id == "last":
-        # Keep last occurrence: iterate reversed, keep first seen
-        seen: set[object] = set()
-        keep: list[int] = []
-        for i in reversed(range(n)):
-            sid = sid_col[i].as_py()
-            if sid not in seen:
-                seen.add(sid)
-                keep.append(i)
-        keep.reverse()
-        return table.take(pa.array(keep, type=pa.int64()))
-
-    if on_duplicate_id == "skip":
-        # Keep first occurrence
-        seen = set()
-        keep = []
-        for i in range(n):
-            sid = sid_col[i].as_py()
-            if sid not in seen:
-                seen.add(sid)
-                keep.append(i)
-        return table.take(pa.array(keep, type=pa.int64()))
-
-    # "error"
-    sids = sid_col.to_pylist()
-    seen_set: set[object] = set()
-    for sid in sids:
-        if sid in seen_set:
+    if on_duplicate_id == "error":
+        uniq, counts = np.unique(values[valid_rows], return_counts=True)
+        if null_rows.size > 1 or (counts > 1).any():
+            sid = None if null_rows.size > 1 else uniq[counts > 1][0].item()
             raise ValueError(
                 f"Duplicate _source_id {sid!r} found in reduce for this Npix tile. "
                 "Use --on-duplicate-id skip or last to resolve."
             )
-        seen_set.add(sid)
-    return table
+        return table
+
+    if on_duplicate_id == "last":
+        valid_rows = valid_rows[::-1]
+        null_rows = null_rows[::-1]
+    _, first = np.unique(values[valid_rows], return_index=True)
+    keep = valid_rows[first]
+    if null_rows.size:
+        keep = np.append(keep, null_rows[0])
+    if keep.size == n:
+        return table
+    keep.sort()
+    return table.take(pa.array(keep, type=pa.int64()))
+
+
+def _dedup_table_python(
+    table: pa.Table,
+    sid_col: pa.Array,
+    on_duplicate_id: DuplicateIdMode,
+) -> pa.Table:
+    """Row-loop fallback for non-integer ``_source_id`` columns."""
+    sids = sid_col.to_pylist()
+    if on_duplicate_id == "error":
+        seen_set: set[object] = set()
+        for sid in sids:
+            if sid in seen_set:
+                raise ValueError(
+                    f"Duplicate _source_id {sid!r} found in reduce for this Npix tile. "
+                    "Use --on-duplicate-id skip or last to resolve."
+                )
+            seen_set.add(sid)
+        return table
+    order = range(len(sids) - 1, -1, -1) if on_duplicate_id == "last" else range(len(sids))
+    seen: set[object] = set()
+    keep: list[int] = []
+    for i in order:
+        if sids[i] not in seen:
+            seen.add(sids[i])
+            keep.append(i)
+    keep.sort()
+    return table.take(pa.array(keep, type=pa.int64()))
 
 
 def _reduce_one_npix(

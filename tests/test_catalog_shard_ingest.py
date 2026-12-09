@@ -375,6 +375,24 @@ class TestReduceDedup:
         out = _dedup_table(t, "error")
         assert len(out) == 3
 
+    @pytest.mark.parametrize("mode", ["skip", "last"])
+    def test_vectorised_matches_row_loop(self, mode):
+        from data_lake.ingest.catalog_shard_ingest import _dedup_table_python
+
+        rng = np.random.default_rng(7)
+        raw = rng.integers(0, 50, 400).tolist()
+        raw = [None if i % 37 == 0 else v for i, v in enumerate(raw)]
+        sids = pa.chunked_array([raw[:150], raw[150:]], type=pa.int64())
+        t = pa.table({LAKE_JOIN_ID_COLUMN: sids, "row": pa.array(np.arange(400))})
+        got = _dedup_table(t, mode)
+        want = _dedup_table_python(t, sids.combine_chunks(), mode)
+        assert got.column("row").to_pylist() == want.column("row").to_pylist()
+
+    def test_error_on_repeated_null(self):
+        t = pa.table({LAKE_JOIN_ID_COLUMN: pa.array([1, None, None], type=pa.int64())})
+        with pytest.raises(ValueError, match="Duplicate _source_id None"):
+            _dedup_table(t, "error")
+
     def test_reduce_dedup_skip(self, catalog_fits_files, shard_root, lake_root, tmp_path):
         """Duplicate part file (simulated by copying) is deduped during reduce."""
         _run_map(catalog_fits_files, shard_root)
