@@ -472,8 +472,8 @@ A typical workflow:
    `query.sql`); step-by-step examples are in
    `notebooks/11_duckdb_catalog_query.ipynb` section 9.
 
-If you later ingest new spectra or cutouts for matched IDs, call
-`update_index_column` so `_spectrum_index` and `_cutout_index` on the native
+If you later ingest new spectra or cutouts for matched IDs, run
+`dl-rebuild-catalog-indices` so `_spectrum_index` and `_cutout_index` on the native
 survey catalog stay in sync. The association file can carry partner IDs and
 separations, while the lake catalog keeps the row indices used by the fast
 accessors.

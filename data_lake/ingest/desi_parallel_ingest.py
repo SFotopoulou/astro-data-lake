@@ -635,9 +635,9 @@ def ingest_spectra_parallel(
         in a tile's Zarr (same as ``dl-ingest-spectra --on-duplicate``).
     track_index_map:
         When True, accumulate ``{source_id: local_index}`` in RAM for the return
-        value and optional catalog patch.  Default False — for millions of spectra
-        this dict can exhaust memory (use :func:`update_index_column_from_zarr_tiles`
-        after ingest instead).
+        value.  Default False — for millions of spectra this dict can exhaust
+        memory.  Catalog indices are rebuilt after ingest with
+        :func:`update_index_column_from_zarr_tiles` (``dl-rebuild-catalog-indices``).
     max_in_flight:
         Max decoder futures in flight (default ``n_workers + 2``).  Lower if the
         process or terminal is killed under memory pressure (e.g. systemd-oomd).
@@ -1014,11 +1014,13 @@ try:
     from ..cli_utils import (
         config_option,
         configure_file_only_logging,
+        echo_catalog_index_followup,
         ingest_token_option,
         load_optional_config,
         logging_options,
         pick,
         progress_option,
+        removed_update_catalog_option,
         require_ingest_permission,
         require_output_root,
         validate_quiet_verbose,
@@ -1100,11 +1102,7 @@ try:
         show_default=True,
         help="If _source_id already exists in a tile Zarr: skip (default), raise, or append.",
     )
-    @click.option(
-        "--update-catalog/--no-update-catalog", default=True, show_default=True,
-        help="Patch _spectrum_index in the Parquet catalog at end "
-             "(skipped silently if no catalog exists for this survey).",
-    )
+    @removed_update_catalog_option
     @progress_option
     @logging_options(log_file_help='File to receive INFO/DEBUG logs (terminal stays clean for the progress bar).  Default: <output>/spectra/<survey>/.ingest.log')
     def cli(
@@ -1125,7 +1123,6 @@ try:
         log_file: Path | None,
         link_id_col: str,
         on_duplicate: str,
-        update_catalog: bool,
         show_progress: bool,
         quiet: bool,
         verbose: bool,
@@ -1220,26 +1217,8 @@ try:
         if result["n_files_failed"]:
             click.echo(f"See failures log: {failures_log}")
 
-        # Optional catalog patch (scan Zarr tiles; avoids a multi-GB in-memory index map)
-        if update_catalog:
-            try:
-                from data_lake.ingest.update_catalog_indices import (
-                    update_index_column_from_zarr_tiles,
-                )
-                n_modified = update_index_column_from_zarr_tiles(
-                    lake_root=resolved_output,
-                    survey_name=survey_name,
-                    kind="spectrum",
-                    healpix_order=resolved_healpix_order,
-                    n_workers=n_workers,
-                    show_progress=show_progress and not quiet,
-                )
-                click.echo(f"Patched _spectrum_index in {n_modified} catalog tile(s).")
-            except FileNotFoundError as exc:
-                log.info(
-                    "Skipping _spectrum_index patch (%s).",
-                    exc,
-                )
+        if result["n_spectra"]:
+            echo_catalog_index_followup(resolved_output, survey_name, "spectrum")
 
 except ImportError:
     cli = None  # type: ignore[assignment]

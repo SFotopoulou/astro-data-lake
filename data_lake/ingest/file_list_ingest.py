@@ -145,6 +145,7 @@ try:
         HeartbeatReporter,
         config_option,
         configure_cli_logging,
+        echo_catalog_index_followup,
         fits_memmap_option,
         hdu_option,
         ingest_token_option,
@@ -152,6 +153,7 @@ try:
         logging_options,
         pick,
         progress_option,
+        removed_update_catalog_option,
         require_ingest_permission,
         require_output_root,
         resolve_log_level,
@@ -415,11 +417,7 @@ try:
     @click.option("--failures-log", type=click.Path(path_type=Path), default=None)
     @progress_option
     @click.option("--no-skip-completed", is_flag=True)
-    @click.option(
-        "--update-catalog/--no-update-catalog", default=True, show_default=True,
-        help="Patch _cutout_index in the Parquet catalog after ingest "
-             "(skipped silently if no catalog exists for this survey).",
-    )
+    @removed_update_catalog_option
     @click.option(
         "--n-workers",
         default=1,
@@ -472,7 +470,6 @@ try:
         failures_log: Path | None,
         show_progress: bool,
         no_skip_completed: bool,
-        update_catalog: bool,
         n_workers: int,
         max_in_flight: int | None,
         files_per_worker: int,
@@ -533,31 +530,14 @@ try:
                 partition_by_dir=partition_by_dir,
                 fits_memmap=fits_memmap.lower(),
             )
-            if update_catalog and result["n_files_succeeded"] > 0:
-                try:
-                    from data_lake.ingest.update_catalog_indices import (
-                        update_index_column_from_zarr_tiles,
-                    )
-                    n_modified = update_index_column_from_zarr_tiles(
-                        lake_root=lake,
-                        survey_name=survey_name,
-                        kind="cutout",
-                        healpix_order=n,
-                        n_workers=n_workers,
-                        show_progress=show_progress and not quiet,
-                    )
-                    click.echo(f"Patched _cutout_index in {n_modified} catalog tile(s).")
-                except FileNotFoundError:
-                    log.info(
-                        "No catalog found for survey %r — skipping _cutout_index patch.",
-                        survey_name,
-                    )
+            if result["n_files_succeeded"] > 0:
+                echo_catalog_index_followup(lake, survey_name, "cutout")
             sys.exit(0 if result["n_files_failed"] == 0 else 1)
 
-        # Accumulate index_map across all files so we patch the catalog once.
-        total_index_map: dict[int, tuple[int, int]] = {}
+        n_written = 0
 
         def one(p: Path) -> None:
+            nonlocal n_written
             m = ingest_cutouts_from_fits(
                 source_path=p,
                 output_root=lake,
@@ -573,7 +553,7 @@ try:
                 on_duplicate_source_id=on_duplicate,  # type: ignore[arg-type]
                 fits_memmap=fits_memmap.lower(),
             )
-            total_index_map.update(m)
+            n_written += len(m)
 
         hb_interval = heartbeat_interval if heartbeat_interval is not None else (300 if quiet else 0)
         hb = HeartbeatReporter(interval_s=hb_interval, label="cutout-ingest")
@@ -593,23 +573,8 @@ try:
         if hb.enabled:
             hb.final()
 
-        if update_catalog and total_index_map:
-            try:
-                from data_lake.ingest.update_catalog_indices import update_index_column
-                n_modified = update_index_column(
-                    lake_root=lake,
-                    survey_name=survey_name,
-                    source_id_to_index=total_index_map,
-                    kind="cutout",
-                    healpix_order=n,
-                    link_id_col=None,
-                )
-                click.echo(f"Patched _cutout_index in {n_modified} catalog tile(s).")
-            except FileNotFoundError:
-                log.info(
-                    "No catalog found for survey %r — skipping _cutout_index patch.",
-                    survey_name,
-                )
+        if n_written:
+            echo_catalog_index_followup(lake, survey_name, "cutout")
 
         sys.exit(code)
 
@@ -699,10 +664,7 @@ try:
     @click.option("--failures-log", type=click.Path(path_type=Path), default=None)
     @progress_option
     @click.option("--no-skip-completed", is_flag=True)
-    @click.option(
-        "--update-catalog/--no-update-catalog", default=True, show_default=True,
-        help="Patch _spectrum_index in the Parquet catalog after ingest.",
-    )
+    @removed_update_catalog_option
     @click.option(
         "--n-workers",
         default=1,
@@ -761,7 +723,6 @@ try:
         failures_log: Path | None,
         show_progress: bool,
         no_skip_completed: bool,
-        update_catalog: bool,
         n_workers: int,
         max_in_flight: int | None,
         max_open_tiles: int,
@@ -844,32 +805,16 @@ try:
                 on_duplicate_source_id=on_duplicate,  # type: ignore[arg-type]
                 files_per_worker=files_per_worker,
             )
-            if update_catalog and result["n_spectra"] > 0:
-                try:
-                    from data_lake.ingest.update_catalog_indices import (
-                        update_index_column_from_zarr_tiles,
-                    )
-                    n_modified = update_index_column_from_zarr_tiles(
-                        lake_root=lake,
-                        survey_name=survey_name,
-                        kind="spectrum",
-                        healpix_order=n,
-                        n_workers=n_workers,
-                        show_progress=show_progress and not quiet,
-                    )
-                    click.echo(f"Patched _spectrum_index in {n_modified} catalog tile(s).")
-                except FileNotFoundError:
-                    log.info(
-                        "No catalog found for survey %r — skipping _spectrum_index patch.",
-                        survey_name,
-                    )
+            if result["n_spectra"] > 0:
+                echo_catalog_index_followup(lake, survey_name, "spectrum")
             sys.exit(0 if result["n_files_failed"] == 0 else 1)
 
         from data_lake.ingest.fits_to_spectra_zarr import ingest_spectra_from_fits
 
-        total_index_map: dict[int, tuple[int, int]] = {}
+        n_written = 0
 
         def one(p: Path) -> None:
+            nonlocal n_written
             m = ingest_spectra_from_fits(
                 source_path=p,
                 output_root=lake,
@@ -888,7 +833,7 @@ try:
                 specobj_lookup_from_plate=specobj_lookup_from_plate,
                 specobj_id_layout=specobj_id_layout.lower(),
             )
-            total_index_map.update(m)
+            n_written += len(m)
 
         hb_interval = heartbeat_interval if heartbeat_interval is not None else (300 if quiet else 0)
         hb = HeartbeatReporter(interval_s=hb_interval, label="spectra-ingest")
@@ -908,23 +853,8 @@ try:
         if hb.enabled:
             hb.final()
 
-        if update_catalog and total_index_map:
-            try:
-                from data_lake.ingest.update_catalog_indices import update_index_column
-                n_modified = update_index_column(
-                    lake_root=lake,
-                    survey_name=survey_name,
-                    source_id_to_index=total_index_map,
-                    kind="spectrum",
-                    healpix_order=n,
-                    link_id_col=None,
-                )
-                click.echo(f"Patched _spectrum_index in {n_modified} catalog tile(s).")
-            except FileNotFoundError:
-                log.info(
-                    "No catalog found for survey %r — skipping _spectrum_index patch.",
-                    survey_name,
-                )
+        if n_written:
+            echo_catalog_index_followup(lake, survey_name, "spectrum")
 
         sys.exit(code)
 

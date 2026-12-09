@@ -16,6 +16,10 @@
 #   export COADD_LIST=/path/to/coadds.txt
 #   sbatch scripts/slurm_batch_ingest_spectra.sh
 #
+# When every coadd is ingested, link the catalog once:
+#   dl-rebuild-catalog-indices --config "$DATA_LAKE_CONFIG" --survey DESI_DR1 \
+#     --kind spectrum --n-workers 16
+#
 #SBATCH --job-name=dl-desi-spectra
 #SBATCH --partition=slow
 #SBATCH --nodes=1
@@ -50,5 +54,4 @@ exec dl-ingest-spectra-batch-desi-coadds \
   --max-in-flight $((N_WORKERS + 2)) \
   --max-open-tiles 64 \
   --healpix-order 5 \
-  --on-duplicate skip \
-  --update-catalog
+  --on-duplicate skip

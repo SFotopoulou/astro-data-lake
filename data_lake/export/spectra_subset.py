@@ -242,6 +242,7 @@ try:
         logging_options,
         progress_option,
         resolve_log_level,
+        tile_scan_option,
         validate_quiet_verbose,
     )
     from data_lake.knobs import DEFAULT_CHUNKS_PER_SHARD, DEFAULT_FITS_CHUNK_ROWS
@@ -344,8 +345,9 @@ try:
     @click.option(
         "--with-catalog/--no-with-catalog", default=True,
         help="Use the Parquet catalog's _spectrum_index column for fast lookup "
-             "when available (default: yes; falls back to tile scan).",
+             "when available (default: yes). See --tile-scan for IDs it does not link.",
     )
+    @tile_scan_option
     @click.option(
         "--missing",
         type=click.Choice(["skip", "error"]),
@@ -393,6 +395,7 @@ try:
         lake_root: Path | None,
         config_path: Path | None,
         with_catalog: bool,
+        tile_scan: str,
         missing: str,
         chunks_per_shard: int,
         overwrite: bool,
@@ -548,6 +551,7 @@ try:
                     lake_root=lake_root,
                     survey_name=survey_name,
                     catalog_accessor=catalog_accessor,
+                    tile_scan=tile_scan,
                 ) as acc:
                     result = acc.extract_subset(
                         source_ids=source_ids,

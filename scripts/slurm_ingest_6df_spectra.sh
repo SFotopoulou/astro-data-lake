@@ -19,6 +19,10 @@
 #   sbatch scripts/slurm_ingest_6df_spectra.sh
 #
 # Re-submit to resume: checkpoint tracks completed files.
+#
+# When every file is ingested, link the catalog once:
+#   dl-rebuild-catalog-indices --config "$DATA_LAKE_CONFIG" --survey SIXDF_DR3 \
+#     --kind spectrum --n-workers 8
 
 #SBATCH --job-name=dl-6df-spectra
 #SBATCH --partition=slow
@@ -67,7 +71,6 @@ dl-ingest-spectra-from-list \
   --on-length-mismatch pad \
   --checkpoint "${CHECKPOINT}" \
   --failures-log "${FAILURES_LOG}" \
-  --update-catalog \
   --verbose
 
 EXIT_CODE=$?

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -566,6 +567,14 @@ def _product_source_ids(lake_root: Path, product: str) -> list[int]:
     return [int(v) for v in tbl.column(LAKE_JOIN_ID_COLUMN).to_pylist() if v is not None]
 
 
+def _enter_survey_catalog(stack: ExitStack, lake_root: Path, survey: str) -> Any:
+    """Open *survey*'s catalog on *stack* for index lookups, or ``None`` if absent."""
+    try:
+        return stack.enter_context(CatalogAccessor(lake_root, survey))
+    except FileNotFoundError:
+        return None
+
+
 def _extract_cutouts_to_fits(
     lake_root: Path,
     survey: str,
@@ -581,7 +590,9 @@ def _extract_cutouts_to_fits(
     out_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     missing_ids: list[int] = []
-    with CutoutAccessor(lake_root, survey) as acc:
+    with ExitStack() as stack:
+        cat = _enter_survey_catalog(stack, lake_root, survey)
+        acc = stack.enter_context(CutoutAccessor(lake_root, survey, catalog_accessor=cat))
         npix_arr, local_arr = acc.locate(source_ids)
         for sid, npix, local_idx in zip(source_ids, npix_arr.tolist(), local_arr.tolist()):
             try:
@@ -645,7 +656,13 @@ def extract_modalities_for_product(
             from data_lake.io.spectra import SpectrumAccessor
 
             out = output_dir / f"spectra_{base_survey}.zarr"
-            with SpectrumAccessor(lake_root=lake_root, survey_name=base_survey) as acc:
+            with ExitStack() as stack:
+                cat = _enter_survey_catalog(stack, lake_root, base_survey)
+                acc = stack.enter_context(
+                    SpectrumAccessor(
+                        lake_root=lake_root, survey_name=base_survey, catalog_accessor=cat,
+                    )
+                )
                 res = acc.extract_subset(
                     source_ids=np.asarray(source_ids, dtype=np.int64),
                     output=out,

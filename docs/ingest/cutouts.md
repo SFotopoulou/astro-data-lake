@@ -6,9 +6,10 @@ you have one stamp per object, or full-field images you want to cut into stamps 
 
 Cutouts are stored as Zarr v3 stacks, one group per HEALPix (Hierarchical Equal Area
 isoLatitude Pixelization) tile under `cutouts/<survey>/`. Each ingested FITS file adds one
-or more rows to the tile's `_source_id`, `images` and `wcs` arrays. With the default
-`--update-catalog`, the matching catalog rows get `_cutout_index` (and `_cutout_npix`) set
-to that row's position, so retrieval can find the stamp without scanning.
+or more rows to the tile's `_source_id`, `images` and `wcs` arrays. A separate
+`dl-rebuild-catalog-indices --kind cutout` step then sets `_cutout_index` (and
+`_cutout_npix`) on the matching catalog rows to that row's position, so retrieval can find
+the stamp without scanning.
 
 ## Typical workflow: one FITS file per catalog row
 
@@ -27,12 +28,16 @@ dl-ingest-catalog zall-pix-iron.fits --survey DESI_DR1 \
 dl-ingest-cutouts-from-list cutout_files.txt --survey DESI_DR1 \
   --ra-col TARGET_RA --dec-col TARGET_DEC --link-id-col TARGETID,SURVEY,PROGRAM \
   --on-duplicate skip
+
+# 3. Once all cutout ingests are done, link the catalog in one pass.
+dl-rebuild-catalog-indices --survey DESI_DR1 --kind cutout --n-workers 16
 ```
 
 Use the same `--survey`, sky columns and `--link-id-col` as the catalog so the cutout
-`_source_id` values match and `_cutout_index` can be patched. If no catalog exists yet for
-the survey, the patch is skipped; run `dl-rebuild-catalog-indices --survey <name> --kind cutout`
-after ingesting the catalog.
+`_source_id` values match and step 3 can link them. Cutout ingest never modifies the
+catalog; keeping linking as its own step means each catalog tile is rewritten once, after
+all ingest jobs, instead of once per ingest run. Run step 3 again whenever cutouts are
+added. Until then, new cutouts are reported as missing by catalog-backed lookups.
 
 For a single file, `dl-ingest-cutouts FILE --survey ...` takes the same core flags.
 `dl-ingest-cutouts-from-list` adds checkpointing (`--checkpoint`, `--no-skip-completed`),
@@ -66,7 +71,6 @@ If the `--ra-col` / `--dec-col` keywords are missing, ingest falls back to
 | `--image-hdu N` | `0` | `0` reads every HDU that has image data, each as its own cutout row; `N > 0` reads only HDU `N` |
 | `--band-axis` | axis 0 for 3-D data | Band axis of a 3-D image |
 | `--on-duplicate` | `skip` | `skip`, `error` or `append` when a `_source_id` is already in the tile |
-| `--update-catalog / --no-update-catalog` | on | Patch `_cutout_index` in the catalog after ingest |
 | `--healpix-order` | config, else 5 | HEALPix order |
 | `--n-workers N` | `1` | `dl-ingest-cutouts-from-list` only: decode files in `N` processes with one Zarr writer; `--files-per-worker` and `--max-in-flight` tune batching |
 | `--fits-memmap` | `auto` | FITS read policy; see [FITS I/O tuning](batch-and-checkpoints.md#fits-io-tuning-memmap-and-workers) |

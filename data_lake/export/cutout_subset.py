@@ -45,6 +45,7 @@ try:
         logging_options,
         progress_option,
         resolve_log_level,
+        tile_scan_option,
         validate_quiet_verbose,
     )
 
@@ -131,9 +132,11 @@ try:
         show_default=True,
         help=(
             "Use the Parquet catalog for fast tile lookup and to embed native "
-            "link-id columns (TARGETID, SURVEY, …) into Zarr/HDF5 output."
+            "link-id columns (TARGETID, SURVEY, …) into Zarr/HDF5 output. "
+            "See --tile-scan for IDs it does not link."
         ),
     )
+    @tile_scan_option
     @click.option("--lake-root", default=None, type=click.Path(path_type=Path))
     @config_option
     @progress_option
@@ -153,6 +156,7 @@ try:
         overwrite: bool,
         yes: bool,
         with_catalog: bool,
+        tile_scan: str,
         lake_root: Path | None,
         config_path: Path | None,
         show_progress: bool,
@@ -228,6 +232,7 @@ try:
 
             with CutoutAccessor(
                 lake_root, survey_name, catalog_accessor=catalog_accessor,
+                tile_scan=tile_scan,
             ) as acc:
                 target_bridge = None
                 try:

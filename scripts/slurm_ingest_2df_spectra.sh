@@ -24,6 +24,10 @@
 #   Re-submit the same sbatch command — the checkpoint file keeps track of
 #   already-processed files; they are skipped automatically.
 #
+# When every file is ingested, link the catalog once:
+#   dl-rebuild-catalog-indices --config "$DATA_LAKE_CONFIG" --survey 2DFGRS_DR3 \
+#     --kind spectrum --n-workers 8
+#
 # Reviewing failures:
 #   cat $CHECKPOINT_DIR/failures.jsonl | python -m json.tool | less
 #   # Extract just the failed paths for a retry list:
@@ -104,7 +108,6 @@ INGEST_ARGS=(
     --on-length-mismatch pad
     --checkpoint "${CHECKPOINT}"
     --failures-log "${FAILURES_LOG}"
-    --update-catalog
     --verbose
 )
 if [[ "${N_WORKERS}" -gt 1 ]]; then

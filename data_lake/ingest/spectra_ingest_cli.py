@@ -12,11 +12,13 @@ import numpy as np
 from data_lake.cli_utils import (
     config_option,
     configure_cli_logging,
+    echo_catalog_index_followup,
     fits_memmap_option,
     ingest_token_option,
     load_optional_config,
     logging_options,
     pick,
+    removed_update_catalog_option,
     require_ingest_permission,
     require_output_root,
     resolve_log_level,
@@ -124,11 +126,7 @@ log = logging.getLogger(__name__)
                   "Requires DESI coadd input and wavelength-mode=shared. "
                   "Overrides config; default false."
               ))
-@click.option(
-    "--update-catalog/--no-update-catalog", default=True, show_default=True,
-    help="Patch _spectrum_index in the Parquet catalog after ingest "
-         "(skipped silently if no catalog exists for this survey).",
-)
+@removed_update_catalog_option
 @fits_memmap_option
 @logging_options
 def cli(
@@ -152,7 +150,6 @@ def cli(
     on_length_mismatch: str,
     on_duplicate: str,
     with_resolution: bool | None,
-    update_catalog: bool,
     fits_memmap: str,
     log_file: Path | None,
     quiet: bool,
@@ -204,21 +201,6 @@ def cli(
         fits_memmap=fits_memmap.lower(),
     )
 
-    if update_catalog and index_map:
-        try:
-            from data_lake.ingest.update_catalog_indices import update_index_column
-            n_modified = update_index_column(
-                lake_root=resolved_output,
-                survey_name=survey_name,
-                source_id_to_index=index_map,
-                kind="spectrum",
-                healpix_order=resolved_healpix_order,
-                link_id_col=None,
-            )
-            click.echo(f"Patched _spectrum_index in {n_modified} catalog tile(s).")
-        except FileNotFoundError:
-            log.info(
-                "No catalog found for survey %r — skipping _spectrum_index patch.",
-                survey_name,
-            )
+    if index_map:
+        echo_catalog_index_followup(resolved_output, survey_name, "spectrum")
 

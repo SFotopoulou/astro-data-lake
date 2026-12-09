@@ -8,8 +8,8 @@ Each HEALPix tile is stored as a separate Zarr group:
       _source_id/ shape=(N_sources,)                int64
       wcs/       shape=(N_sources,)                 structured array with WCS scalars
 
-After ingest, update the survey Parquet catalog with ``_cutout_index`` (tile-local
-row index) using :func:`data_lake.ingest.update_catalog_indices.update_index_column`.
+After ingest, write ``_cutout_index`` (tile-local row index) into the survey
+Parquet catalog with ``dl-rebuild-catalog-indices --kind cutout``.
 Fast random access uses that index together with the tile's ``_source_id`` array;
 there is **no** separate ``index.parquet`` sidecar on disk.
 """
@@ -449,10 +449,12 @@ try:
     from ..cli_utils import (
         config_option,
         configure_cli_logging,
+        echo_catalog_index_followup,
         ingest_token_option,
         load_optional_config,
         logging_options,
         pick,
+        removed_update_catalog_option,
         require_ingest_permission,
         require_output_root,
         resolve_log_level,
@@ -499,11 +501,7 @@ try:
         show_default=True,
         help="If source_id already exists in a tile: skip (default), raise, or append rows.",
     )
-    @click.option(
-        "--update-catalog/--no-update-catalog", default=True, show_default=True,
-        help="Patch _cutout_index in the Parquet catalog after ingest "
-             "(skipped silently if no catalog exists for this survey).",
-    )
+    @removed_update_catalog_option
     @fits_memmap_option
     @logging_options
     def cli(
@@ -521,7 +519,6 @@ try:
         band_names: str | None,
         dtype: str,
         on_duplicate: str,
-        update_catalog: bool,
         fits_memmap: str,
         log_file: Path | None,
         quiet: bool,
@@ -565,23 +562,8 @@ try:
             fits_memmap=fits_memmap.lower(),
         )
 
-        if update_catalog and index_map:
-            try:
-                from data_lake.ingest.update_catalog_indices import update_index_column
-                n_modified = update_index_column(
-                    lake_root=resolved_output,
-                    survey_name=survey_name,
-                    source_id_to_index=index_map,
-                    kind="cutout",
-                    healpix_order=resolved_healpix_order,
-                    link_id_col=None,
-                )
-                click.echo(f"Patched _cutout_index in {n_modified} catalog tile(s).")
-            except FileNotFoundError:
-                log.info(
-                    "No catalog found for survey %r — skipping _cutout_index patch.",
-                    survey_name,
-                )
+        if index_map:
+            echo_catalog_index_followup(resolved_output, survey_name, "cutout")
 
 except ImportError:
     cli = None  # type: ignore[assignment]

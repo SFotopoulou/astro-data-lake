@@ -114,6 +114,61 @@ def progress_option(f: F) -> F:
     )(f)
 
 
+def tile_scan_option(f: F) -> F:
+    """Add ``--tile-scan {auto,always,never}`` for spectrum/cutout ID resolution."""
+    return click.option(
+        "--tile-scan",
+        "tile_scan",
+        type=click.Choice(["auto", "always", "never"]),
+        default="auto",
+        show_default=True,
+        help=(
+            "When to open Zarr tiles to resolve IDs. auto: scan only when no catalog "
+            "with an index column is attached (the catalog is authoritative otherwise); "
+            "always: also scan for IDs the catalog does not link (stale catalog); "
+            "never: report unresolved IDs as missing."
+        ),
+    )(f)
+
+
+def _reject_update_catalog(ctx: click.Context, _param: click.Parameter, value: bool | None) -> None:
+    if value is None:
+        return
+    raise click.UsageError(
+        "--update-catalog / --no-update-catalog were removed: ingest no longer patches the "
+        "catalog. Run dl-rebuild-catalog-indices --survey <SURVEY> --kind <spectrum|cutout> "
+        "once after ingest.",
+        ctx=ctx,
+    )
+
+
+def removed_update_catalog_option(f: F) -> F:
+    """Hidden ``--update-catalog/--no-update-catalog`` that fails with migration guidance."""
+    return click.option(
+        "--update-catalog/--no-update-catalog",
+        default=None,
+        hidden=True,
+        expose_value=False,
+        is_eager=True,
+        callback=_reject_update_catalog,
+    )(f)
+
+
+def echo_catalog_index_followup(lake_root: Path | str, survey_name: str, kind: str) -> None:
+    """After an ingest, print the ``dl-rebuild-catalog-indices`` command if a catalog exists."""
+    from .schema_registry import CATALOGS_LAYER
+
+    if not (Path(lake_root) / CATALOGS_LAYER / survey_name).is_dir():
+        return
+    click.echo(
+        f"Catalog index _{kind}_index not updated. Once all {kind} ingests for "
+        f"{survey_name!r} are done, run:\n"
+        f"  dl-rebuild-catalog-indices --survey {survey_name} --kind {kind} "
+        f"--n-workers <N> {lake_root}",
+        err=True,
+    )
+
+
 def apply_fits_memmap_env(fits_memmap: str) -> None:
     """Set ``DATA_LAKE_FITS_MEMMAP`` so ``FitsReadPolicy.from_env()`` matches the CLI flag."""
     os.environ["DATA_LAKE_FITS_MEMMAP"] = fits_memmap.strip().lower()

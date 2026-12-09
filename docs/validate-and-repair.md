@@ -32,7 +32,7 @@ dl-validate-catalog-spectra-link --all
 
 ## Verify catalog ↔ spectra linkage
 
-After a spectrum ingest (with `--update-catalog`, the default), every catalog
+After spectrum ingest and `dl-rebuild-catalog-indices`, every catalog
 row that has a spectrum carries `_source_id`, `_healpix_order{N}` and
 `_spectrum_index`, which points at the matching row in the paired
 `Npix=*.zarr` spectrum tile. Check this in two steps:
@@ -76,9 +76,6 @@ catalog tile in a single pass. Parallelise the catalog patch with
 ```bash
 dl-rebuild-catalog-indices --survey SDSS_DR17 --kind spectrum --n-workers 8
 ```
-
-Batch ingests with `--update-catalog` run the same rebuild after ingest, using
-the run's `--n-workers`.
 
 Override the partitioning only when needed: `--healpix-order 1` (must match the
 catalog's `healpix_order`).

@@ -196,9 +196,11 @@ the ingest. Do not run parallel whole-file batch ingest on `packed-vector`
 Every catalog ingest finishes with `dl-finalize-catalog`, which writes the
 `_metadata` and `_common_metadata` footer files that let DuckDB skip tiles
 when filtering. Run `dl-finalize-catalog --survey NAME` yourself only after
-`--defer-finalize` ingests or a batch job that was killed. Keep spectrum and
-cutout ingest on `--update-catalog` (the default) so the catalog index columns
-are filled in.
+`--defer-finalize` ingests or a batch job that was killed. Spectrum and cutout
+ingest do not touch the catalog; run `dl-rebuild-catalog-indices --n-workers N`
+once after the last ingest job so the catalog index columns are filled in.
+Keeping this out of the ingest jobs avoids re-reading and rewriting catalog
+tiles in every batch.
 
 See [Batch ingest and checkpoints](ingest/batch-and-checkpoints.md) for the
 FITS memory-mapping policy and worker guidance on HDD vs NVMe.

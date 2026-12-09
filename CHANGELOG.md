@@ -7,15 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **`--update-catalog` / `--no-update-catalog`** on every spectrum and cutout ingest command (`dl-ingest-spectra`, `dl-ingest-cutouts`, `dl-ingest-spectra-from-list`, `dl-ingest-cutouts-from-list`, `dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`). Ingest no longer modifies the catalog: run `dl-rebuild-catalog-indices --survey <S> --kind spectrum|cutout --n-workers N` once after all ingest jobs. The on-by-default patch re-read and rewrote catalog tiles and `_metadata` in every batch and competed with ingest I/O. Passing either flag now fails with a usage error that names the rebuild command; ingest prints that command at the end when the survey has a catalog. Sequential file-list ingest also no longer accumulates a per-source index map in memory. Ingest-advisor recommendations (`recommend_ingest`, MCP lake server) drop the flag and add a `rebuild-indices` Slurm script; the bundled Slurm scripts drop it too.
+
 ### Fixed
 
-- **Catalog index rebuild** (`dl-rebuild-catalog-indices` and batch `--update-catalog`) no longer rebuilds the full spectrum/cutout `_source_id` set for every catalog tile (about 12.7 s/tile on DESI DR1, about 65 h for 18k tiles).
+- **Catalog index rebuild** (`dl-rebuild-catalog-indices`) no longer rebuilds the full spectrum/cutout `_source_id` set for every catalog tile (about 12.7 s/tile on DESI DR1, about 65 h for 18k tiles).
 - **spPlate `--specobj-lookup-from-catalog`** (`dl-ingest-spectra`, `dl-ingest-spectra-from-list`, `dl-debug-specobj-lookup`) reads the catalog's plate, MJD, fiber and ID columns once per process into a sorted index, invalidated when `catalog_info.json` or `_metadata` changes. Before, it rescanned every catalog tile for each plate (about 10× faster at 2,000 tiles and 50 plates, same fiber maps).
 - **spPlate `--specobj-lookup` sidecar** no longer converts the whole survey column to a Python list for every plate.
-- **Batch `--update-catalog`** (`dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`, `dl-ingest-*-from-list --n-workers`) patches the catalog with the run's `--n-workers` and shows a progress bar; it was always serial and silent.
 - **`dl-extract-catalog --target-list` on the tile path** (`--output-dir`, `--engine tiles`, and `--limit` under `auto`) no longer builds a DuckDB semi-join hash table over all target IDs for every tile. Each tile is filtered on the Arrow path against the sorted unique IDs (`searchsorted`). Synthetic benchmark (1000 tiles, 2M IDs, 8 workers): 18.8 s → 2.5 s, identical rows. Non-integer link columns keep the DuckDB filter. `--output-dir` workers also reuse one DuckDB connection per thread for `--where` and queue at most `4 × workers` tiles.
+- **`CutoutAccessor` single-ID lookup with a catalog** (`get_cutout`, `get_cutout_at` callers) returned the tile's last stamp for sources with `_cutout_index = -1`; it now raises `KeyError` (or tile-scans under `tile_scan="always"`).
+- **`dl-gather` modality extract** (spectra/cutouts) attaches the base survey catalog when present, so IDs are resolved via its index columns instead of scanning every Zarr tile.
 
 ### Changed
+
+- **Spectrum/cutout ID resolution no longer silently scans every Zarr tile when a catalog is attached.** New `tile_scan` policy on `SpectrumAccessor` / `CutoutAccessor` and `--tile-scan {auto,always,never}` on `dl-extract-spectra-subset` / `dl-extract-cutout-subset`. Under the default `auto`, a catalog with `_spectrum_index` / `_cutout_index` is authoritative: unlinked IDs are reported as missing with a warning pointing to `dl-rebuild-catalog-indices` or `--tile-scan always`. Tiles are scanned only without a catalog (or without index columns), with a warning giving the tile count. Use `--tile-scan always` (`tile_scan="always"`) for the previous behaviour on stale catalogs. Catalog lookup errors now raise instead of falling back to a scan.
 
 - **Catalog index rebuild internals**: the Zarr index map is held as sorted int64 arrays (`IndexLookup`, 24 bytes per spectrum) instead of a dict of tuples; each catalog tile is matched with one vectorised lookup instead of per-row Python loops. With `--n-workers > 1` the map is memory-mapped by workers instead of pickled into each one, and at most `4 × n_workers` tiles are queued at a time. `_metadata` regeneration reads tile footers on a 16-thread pool. Logs report time per phase (`zarr-scan`, `catalog-patch`, `metadata`) and warn about source IDs present in more than one Zarr tile.
 

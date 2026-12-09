@@ -56,8 +56,11 @@ Pass `--tile-mode append` when several catalog files can land in the same HEALPi
 which leaves an existing tile untouched, so rows from later files that fall into an
 already-written tile are dropped.
 
-Spectrum and cutout ingest patch `_spectrum_index` / `_cutout_index` in the catalog when
-`--update-catalog` is on (the default).
+Spectrum and cutout ingest do not modify the catalog. After the last batch, run
+`dl-rebuild-catalog-indices --survey <name> --kind spectrum|cutout --n-workers N` once to
+fill `_spectrum_index` / `_cutout_index`. Linking once at the end, rather than inside every
+batch or resubmitted job, rewrites each catalog tile a single time and keeps ingest I/O
+separate from catalog writes.
 
 SDSS spectrum lists often differ slightly in pixel count. `--on-length-mismatch` defaults
 to `error`, but for the `sdss_boss` and `sdss_spplate` formats ingest switches `error` to
@@ -384,8 +387,8 @@ crossmatch at scale:
 
 1. **Index columns.** Catalog tiles should carry `_spectrum_index` and/or `_cutout_index`,
    plus `_spectrum_npix` / `_cutout_npix` when the spectrum or cutout HEALPix order differs
-   from the catalog. Spectrum and cutout ingest patch these when `--update-catalog` is on
-   (the default).
+   from the catalog. `dl-rebuild-catalog-indices` writes these after spectrum or cutout
+   ingest.
 2. **Finalize after interrupted batch jobs.** Run `dl-finalize-catalog --survey <name>` so
    `_common_metadata`, `_metadata`, `catalog_info.json` and `schema_manifest.json` exist.
    Schema lookups read `_common_metadata`; older catalogs without it fall back to reading
@@ -397,6 +400,7 @@ crossmatch at scale:
 4. **Storage locality.** Keep the lake root on local SSD when possible; on NFS or Lustre use
    fewer parallel workers (see [FITS I/O tuning](#fits-io-tuning-memmap-and-workers)).
 
-If `_spectrum_index` is missing, retrieval falls back to scanning Zarr tiles for the
-requested IDs, which is much slower. Repair it by re-running spectrum ingest with
-`--update-catalog`, or with `dl-rebuild-catalog-indices`.
+If the catalog has no `_spectrum_index` column, retrieval scans Zarr tiles for the requested
+IDs, which is much slower. If the column exists but newer spectra are not linked yet,
+catalog-backed lookups report them as missing. In both cases run
+`dl-rebuild-catalog-indices`.

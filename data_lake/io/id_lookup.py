@@ -2,6 +2,16 @@
 Bulk source_id → (npix, local_index) resolution for spectra and cutouts.
 
 Combines batched DuckDB catalog queries with optional vectorised Zarr tile scans.
+
+Tile-scan policy (``tile_scan``):
+
+* ``"auto"`` (default) — when the attached catalog carries the modality's
+  index columns it is authoritative: IDs it does not link are reported as
+  missing, without opening Zarr tiles.  Tiles are scanned only when there is
+  no catalog or it has no index columns.
+* ``"always"`` — also scan tiles for IDs the catalog does not link (stale
+  catalog, e.g. spectra ingested since the last ``dl-rebuild-catalog-indices``).
+* ``"never"`` — never scan; unresolved IDs are missing.
 """
 
 from __future__ import annotations
@@ -18,6 +28,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 ModalityKind = Literal["spectrum", "cutout"]
+TileScanPolicy = Literal["auto", "always", "never"]
+TILE_SCAN_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 
 
 def _index_columns(kind: ModalityKind, healpix_order: int) -> tuple[str, str, str]:
@@ -26,6 +38,64 @@ def _index_columns(kind: ModalityKind, healpix_order: int) -> tuple[str, str, st
     npix_col = f"_{kind}_npix"
     hp_col = f"_healpix_order{healpix_order}"
     return index_col, npix_col, hp_col
+
+
+def validate_tile_scan(tile_scan: str) -> TileScanPolicy:
+    if tile_scan not in TILE_SCAN_POLICIES:
+        raise ValueError(f"tile_scan must be one of {TILE_SCAN_POLICIES}, got {tile_scan!r}")
+    return tile_scan  # type: ignore[return-value]
+
+
+def catalog_links_modality(catalog: CatalogAccessor | None, kind: ModalityKind) -> bool:
+    """True when *catalog* has the index and tile columns to resolve *kind* IDs."""
+    if catalog is None:
+        return False
+    index_col, npix_col, hp_col = _index_columns(kind, catalog.healpix_order)
+    cols = catalog.columns
+    return index_col in cols and (npix_col in cols or hp_col in cols)
+
+
+def _scan_allowed(catalog: CatalogAccessor | None, kind: ModalityKind, tile_scan: str) -> bool:
+    policy = validate_tile_scan(tile_scan)
+    if policy == "always":
+        return True
+    if policy == "never":
+        return False
+    return not catalog_links_modality(catalog, kind)
+
+
+def catalog_single_lookup(
+    catalog: CatalogAccessor | None,
+    kind: ModalityKind,
+    source_id: int,
+    *,
+    tile_scan: str = "auto",
+) -> tuple[int, int] | None:
+    """Resolve one ID through the catalog.
+
+    Returns ``(npix, local_index)``, or ``None`` when the caller should fall back
+    to a tile scan.  Raises ``KeyError`` when the ID is unresolved and the policy
+    forbids a scan.
+    """
+    if catalog_links_modality(catalog, kind):
+        assert catalog is not None
+        try:
+            npix, local_idx = catalog.get_tile_index(int(source_id), kind=kind)
+        except KeyError:
+            npix, local_idx = -1, -1
+        if local_idx >= 0:
+            return int(npix), int(local_idx)
+        if not _scan_allowed(catalog, kind, tile_scan):
+            raise KeyError(
+                f"source_id={source_id} has no {kind} linked in catalog "
+                f"{catalog.survey_name!r} (_{kind}_index < 0 or not in catalog). "
+                f"If it was ingested after the catalog, run dl-rebuild-catalog-indices "
+                f"--kind {kind}, or use tile_scan='always'."
+            )
+        return None
+    if not _scan_allowed(catalog, kind, tile_scan):
+        raise KeyError(f"source_id={source_id}: no catalog index and tile_scan='never'.")
+    return None
 
 
 def bulk_tile_index_from_catalog(
@@ -64,31 +134,27 @@ def bulk_tile_index_from_catalog(
             return x
 
     n_batches = -(-len(requested_int) // max(1, int(batch_size)))
-    try:
-        for ids_table in tqdm(
-            catalog._id_tables(requested_int, batch_size),
-            total=n_batches,
-            desc=f"catalog {kind} lookup",
-            disable=not show_progress,
-            unit="batch",
-        ):
-            sql = (
-                f'SELECT "{sid_col}", "{tile_col}", "{index_col}" '
-                f'FROM catalog WHERE "{sid_col}" IN (SELECT id FROM {ids_table}) '
-                f'AND "{index_col}" >= 0'
-            )
-            sids, npixs, lidxs = (
-                np.asarray(col, dtype=np.int64)
-                for col in catalog._con.execute(sql).fetchnumpy().values()
-            )
-            result.update(zip(sids.tolist(), zip(npixs.tolist(), lidxs.tolist())))
-    except Exception:  # pragma: no cover - defensive
-        log.warning(
-            "Catalog bulk %s lookup failed; tile scan may be needed.",
-            kind,
-            exc_info=True,
+    for ids_table in tqdm(
+        catalog._id_tables(requested_int, batch_size),
+        total=n_batches,
+        desc=f"catalog {kind} lookup",
+        disable=not show_progress,
+        unit="batch",
+    ):
+        sql = (
+            f'SELECT "{sid_col}", "{tile_col}", "{index_col}" '
+            f'FROM catalog WHERE "{sid_col}" IN (SELECT id FROM {ids_table}) '
+            f'AND "{index_col}" >= 0'
         )
-        result.clear()
+        try:
+            rows = catalog._con.execute(sql).fetchnumpy()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Catalog {kind} lookup failed on {catalog.survey_name!r} "
+                f"(columns {sid_col}, {tile_col}, {index_col}): {exc}"
+            ) from exc
+        sids, npixs, lidxs = (np.asarray(col, dtype=np.int64) for col in rows.values())
+        result.update(zip(sids.tolist(), zip(npixs.tolist(), lidxs.tolist())))
 
     return result
 
@@ -115,8 +181,12 @@ def bulk_tile_index_with_scan(
     scan_tile: Callable[[int, np.ndarray], dict[int, tuple[int, int]]],
     available_tiles: Callable[[], Iterable[int]],
     show_progress: bool = True,
+    tile_scan: str = "auto",
 ) -> dict[int, tuple[int, int]]:
-    """Resolve source IDs using catalog SQL then vectorised tile scan for misses."""
+    """Resolve source IDs using catalog SQL, then a tile scan when *tile_scan* allows.
+
+    See the module docstring for the ``tile_scan`` policy.
+    """
     try:
         from tqdm.auto import tqdm
     except ImportError:
@@ -124,10 +194,13 @@ def bulk_tile_index_with_scan(
         def tqdm(x, **_kw):  # type: ignore[misc]
             return x
 
+    scan = _scan_allowed(catalog, kind, tile_scan)
+    linked = catalog_links_modality(catalog, kind)
     requested_int = np.unique(np.asarray(source_ids, dtype=np.int64).ravel())
     result: dict[int, tuple[int, int]] = {}
 
-    if catalog is not None:
+    if linked:
+        assert catalog is not None
         result = bulk_tile_index_from_catalog(
             catalog, requested_int, kind, show_progress=show_progress,
         )
@@ -138,9 +211,33 @@ def bulk_tile_index_with_scan(
         assume_unique=True,
     )
 
+    if remaining.size > 0 and not scan:
+        if linked:
+            assert catalog is not None
+            log.warning(
+                "%d of %d %s ID(s) are not linked in catalog %r (_%s_index < 0 or "
+                "not in catalog); reporting them as missing without a tile scan. "
+                "If they were ingested after the catalog, run "
+                "dl-rebuild-catalog-indices --kind %s, or pass --tile-scan always.",
+                remaining.size, requested_int.size, kind, catalog.survey_name, kind, kind,
+            )
+        else:
+            log.warning(
+                "%d %s ID(s) unresolved: no catalog index and tile_scan='never'.",
+                remaining.size, kind,
+            )
+        return result
+
     if remaining.size > 0:
+        tiles = list(available_tiles())
+        log.warning(
+            "Resolving %d %s ID(s) by scanning up to %d Zarr tile(s)%s.",
+            remaining.size, kind, len(tiles),
+            "" if linked else
+            " (no catalog with an index column attached; this can be slow on large surveys)",
+        )
         for npix in tqdm(
-            available_tiles(),
+            tiles,
             desc=f"{kind} tile scan",
             disable=not show_progress,
             unit="tile",

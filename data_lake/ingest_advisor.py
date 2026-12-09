@@ -409,7 +409,7 @@ def _spectra_command(
             f"dl-ingest-spectra-from-list {list_arg} --survey {survey} "
             f"--fmt 2df --healpix-order 5 --wavelength-mode shared --on-duplicate skip "
             f"--on-length-mismatch pad --checkpoint checkpoint.json "
-            f"--failures-log failures.jsonl --update-catalog"
+            f"--failures-log failures.jsonl"
         )
         return cmd, rationale, _KNOWN_SLURM_SCRIPTS["2df"]
 
@@ -418,7 +418,7 @@ def _spectra_command(
         cmd = (
             f"dl-ingest-spectra-from-list {list_arg} --survey {survey} "
             f"--fmt 6df --healpix-order 5 --wavelength-mode shared --on-duplicate skip "
-            f"--checkpoint checkpoint.json --failures-log failures.jsonl --update-catalog"
+            f"--checkpoint checkpoint.json --failures-log failures.jsonl"
         )
         return cmd, rationale, _KNOWN_SLURM_SCRIPTS["6df"]
 
@@ -445,8 +445,7 @@ def _spectra_command(
         cmd = (
             f"dl-ingest-spectra-from-list {list_arg} --survey {survey} "
             f"--healpix-order 5 --on-duplicate skip --on-length-mismatch pad "
-            f"--n-workers 4 --checkpoint checkpoint.json --failures-log failures.jsonl "
-            f"--update-catalog"
+            f"--n-workers 4 --checkpoint checkpoint.json --failures-log failures.jsonl"
         )
     else:
         rationale.append("Single spectrum FITS: dl-ingest-spectra.")
@@ -672,6 +671,25 @@ def recommend_ingest(
             ingest_command=command,
             survey=survey,
             state_subdir=f"{survey.lower()}/cutout",
+            include_finalize=False,
+        )
+
+    if modality in ("spectra", "cutout"):
+        kind = "spectrum" if modality == "spectra" else "cutout"
+        rebuild_cmd = (
+            f"dl-rebuild-catalog-indices --config \"${{DATA_LAKE_CONFIG}}\" "
+            f"--survey {survey} --kind {kind} --n-workers 8"
+        )
+        rationale.append(
+            f"After all {modality} ingest jobs for {survey} finish, link the catalog "
+            f"once: {rebuild_cmd}"
+        )
+        extra_slurm["rebuild-indices"] = _generate_slurm_script(
+            job_name=f"dl-{survey.lower()[:20]}-{kind}-idx",
+            ingest_command=rebuild_cmd,
+            survey=survey,
+            state_subdir=f"{survey.lower()}/{modality}",
+            cpus=8,
             include_finalize=False,
         )
 

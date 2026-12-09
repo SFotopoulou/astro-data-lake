@@ -679,14 +679,15 @@ class TestBuildIndexMapFromZarr:
         assert all(v >= 0 for v in spec_idx), f"Some _spectrum_index still -1: {spec_idx}"
 
 
-class TestCutoutFileListParallelPatch:
-    """``dl-ingest-cutouts-from-list --n-workers > 1`` patches the catalog after ingest."""
+class TestCutoutIngestThenRebuild:
+    """Cutout ingest leaves the catalog alone; ``dl-rebuild-catalog-indices`` links it."""
 
-    def test_parallel_ingest_patches_cutout_index(self, tmp_path: Path, monkeypatch) -> None:
+    def test_ingest_then_rebuild_links_cutout_index(self, tmp_path: Path, monkeypatch) -> None:
         from click.testing import CliRunner
 
         from data_lake.cli_utils import INGEST_TOKEN_ENV, write_ingest_token_hash
         from data_lake.ingest.file_list_ingest import cli_cutout_list
+        from data_lake.ingest.update_catalog_indices import cli_rebuild
 
         # Ingest is guarded: give the test its own deployment and token so the
         # result never depends on the operator's shell environment.
@@ -720,23 +721,49 @@ class TestCutoutFileListParallelPatch:
         file_list = tmp_path / "stamps.txt"
         file_list.write_text("\n".join(paths) + "\n")
 
+        cat_root = tmp_path / "catalogs" / "cut_par"
+
+        def cutout_index() -> list[int] | None:
+            tiles = list(cat_root.rglob("Npix=*.parquet"))
+            merged = pa.concat_tables([pq.read_table(t) for t in tiles])
+            if "_cutout_index" not in merged.column_names:
+                return None
+            return merged.column("_cutout_index").to_pylist()
+
+        before = cutout_index()
+        ingest_args = [
+            str(file_list), str(tmp_path),
+            "--survey", "cut_par",
+            "--link-id-col", "TARGETID",
+            "--healpix-order", "5",
+            "--n-workers", "2",
+            "--no-progress",
+        ]
+        result = CliRunner().invoke(cli_cutout_list, ingest_args)
+        assert result.exit_code == 0, result.output + repr(result.exception)
+        assert "dl-rebuild-catalog-indices --survey cut_par --kind cutout" in result.output
+        assert cutout_index() == before
+
         result = CliRunner().invoke(
-            cli_cutout_list,
-            [
-                str(file_list), str(tmp_path),
-                "--survey", "cut_par",
-                "--link-id-col", "TARGETID",
-                "--healpix-order", "5",
-                "--n-workers", "2",
-                "--no-progress",
-            ],
+            cli_rebuild,
+            ["--survey", "cut_par", "--kind", "cutout", "--no-progress", str(tmp_path)],
         )
         assert result.exit_code == 0, result.output + repr(result.exception)
-        assert "Patched _cutout_index" in result.output
+        assert all(v >= 0 for v in cutout_index())
 
-        tiles = list((tmp_path / "catalogs" / "cut_par").rglob("Npix=*.parquet"))
-        merged = pa.concat_tables([pq.read_table(t) for t in tiles])
-        assert all(v >= 0 for v in merged.column("_cutout_index").to_pylist())
+    @pytest.mark.parametrize("flag", ["--update-catalog", "--no-update-catalog"])
+    def test_removed_update_catalog_flag(self, tmp_path: Path, flag: str) -> None:
+        from click.testing import CliRunner
+
+        from data_lake.ingest.file_list_ingest import cli_spectra_list
+
+        file_list = tmp_path / "files.txt"
+        file_list.write_text("")
+        result = CliRunner().invoke(
+            cli_spectra_list, [str(file_list), str(tmp_path), "--survey", "s", flag],
+        )
+        assert result.exit_code == 2
+        assert "dl-rebuild-catalog-indices" in result.output
 
 
 class TestIndexLookup:

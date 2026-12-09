@@ -929,8 +929,8 @@ try:
         Scans the Zarr tiles already on disk for SURVEY and patches the matching
         Parquet catalog tiles — no FITS re-ingestion required.  Rows with no
         spectrum in the current Zarr tile get ``index=-1`` (stale indices cleared).
-        Use this to repair a deployment where spectra or cutouts were ingested
-        without catalog patching, or after Zarr tiles were replaced.
+        Run once after spectrum or cutout ingest (ingest does not touch the
+        catalog), and again whenever Zarr tiles are added or replaced.
         """
         validate_quiet_verbose(quiet, verbose)
         cfg = load_optional_config(config_path)

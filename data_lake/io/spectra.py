@@ -316,6 +316,9 @@ class SpectrumAccessor:
     catalog_accessor:
         Optional ``CatalogAccessor`` for fast O(1) tile lookup via the
         ``_spectrum_index`` catalog column.
+    tile_scan:
+        ``"auto"`` (default), ``"always"`` or ``"never"``: when to scan Zarr
+        tiles for IDs the catalog does not link (see :mod:`data_lake.io.id_lookup`).
     """
 
     def __init__(
@@ -325,7 +328,11 @@ class SpectrumAccessor:
         healpix_order: int | None = None,
         catalog_accessor=None,
         max_open_tiles: int | None = None,
+        tile_scan: str = "auto",
     ) -> None:
+        from data_lake.io.id_lookup import validate_tile_scan
+
+        self._tile_scan = validate_tile_scan(tile_scan)
         self.lake_root = Path(lake_root)
         self.survey_name = survey_name
         self._spectra_root = self.lake_root / "spectra" / survey_name
@@ -401,13 +408,13 @@ class SpectrumAccessor:
 
     def _source_id_to_tile_and_local(self, source_id: int) -> tuple[int, int]:
         """Return (npix, local_index) for a given source_id."""
-        if self._catalog is not None:
-            try:
-                npix, local_idx = self._catalog.get_tile_index(source_id, kind="spectrum")
-                if local_idx >= 0:
-                    return npix, local_idx
-            except (KeyError, Exception):
-                pass
+        from data_lake.io.id_lookup import catalog_single_lookup
+
+        hit = catalog_single_lookup(
+            self._catalog, "spectrum", source_id, tile_scan=self._tile_scan,
+        )
+        if hit is not None:
+            return hit
 
         # Search open tiles
         for npix, idx_map in self._tile_indices.items():
@@ -477,10 +484,10 @@ class SpectrumAccessor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Resolve many source IDs to ``(npix, local_index)`` arrays in one pass.
 
-        Uses one catalog scan per million IDs (when a catalog accessor is
-        attached) plus a tile scan for the rest.  Missing IDs get ``-1`` in
-        both arrays.  Pair with :meth:`get_spectrum_at` instead of calling
-        :meth:`get_spectrum` per source.
+        Uses one catalog scan per million IDs when a catalog accessor is
+        attached; tiles are scanned only as the ``tile_scan`` policy allows.
+        Missing IDs get ``-1`` in both arrays.  Pair with :meth:`get_spectrum_at`
+        instead of calling :meth:`get_spectrum` per source.
         """
         ids = np.asarray(source_ids, dtype=np.int64).ravel()
         return _lookup_to_arrays(
@@ -589,6 +596,7 @@ class SpectrumAccessor:
             scan_tile=self._scan_tile_for_ids,
             available_tiles=self.available_tiles,
             show_progress=show_progress,
+            tile_scan=self._tile_scan,
         )
 
     def _plan_subset_extraction(

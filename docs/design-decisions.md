@@ -28,9 +28,9 @@ Do you have a catalog table? (FITS, CSV, Parquet, VOTable)
 Do you have image cutout stamps?
   → dl-ingest-cutouts stamps.fits --survey NAME --ra-col RA --dec-col DEC --link-id-col ID
 
-Patch catalog indices (only if spectra/cutouts were ingested with --no-update-catalog,
-or the catalog was ingested after them):
-  → dl-rebuild-catalog-indices --survey NAME --kind spectrum
+Link spectra/cutouts to the catalog (once, after all spectrum/cutout ingests):
+  → dl-rebuild-catalog-indices --survey NAME --kind spectrum --n-workers N
+  → dl-rebuild-catalog-indices --survey NAME --kind cutout --n-workers N
   → dl-validate-catalog-spectra-link --survey NAME
 
 Check what is in the lake:
@@ -38,7 +38,7 @@ Check what is in the lake:
   → dl-describe-survey NAME
 ```
 
-Catalog ingest always requires `--link-id-col`. For cutouts and spectra, `--link-id-col` must name the same object ID as the catalog so that the rows link through `_source_id`. `dl-ingest-spectra` and `dl-ingest-cutouts` write `_spectrum_index` / `_cutout_index` into the catalog by default (`--update-catalog`).
+Catalog ingest always requires `--link-id-col`. For cutouts and spectra, `--link-id-col` must name the same object ID as the catalog so that the rows link through `_source_id`. Spectrum and cutout ingest write only Zarr tiles; `dl-rebuild-catalog-indices` then writes `_spectrum_index` / `_cutout_index` into the catalog in one pass (see the "Catalog linking" row below).
 
 ## Key design decisions
 
@@ -52,6 +52,7 @@ Catalog ingest always requires `--link-id-col`. For cutouts and spectra, `--link
 | Spectra format | Zarr v3, sharded (flux/ivar/mask) | Same layout as the cutout layer; a shared wavelength array saves about 30% space |
 | Wavelength mode | shared (default) / per-source | Shared stores one array per tile; use per-source when grids differ between spectra |
 | Spectrum mask | uint8 (default) / uint16 | 8 bits cover the SDSS/DESI defaults; use uint16 if you need more than 8 flag bits |
+| Catalog linking | Separate step: ingest spectra/cutouts, then `dl-rebuild-catalog-indices` once | Patching the catalog inside each ingest run re-reads and rewrites catalog tiles and `_metadata` per batch and competes with ingest I/O; one rebuild at the end rewrites each tile once, is idempotent, and can be re-run after a failure. Catalog-backed lookups treat the catalog as authoritative, so unlinked spectra are reported as missing until the rebuild runs |
 | Sharing unit | Per-tile `.tar` (`dl-pack-tile`: catalog + cutouts + spectra) | Matches the partition granularity; the contents are already compressed |
 | ML data loading | `CutoutDataset` / `SpectrumDataset` (map-style) or `TileCutoutDataset` / `TileSpectrumDataset` (iterable) | Map-style for random sampling; tile-iterable for full-epoch streaming |
 

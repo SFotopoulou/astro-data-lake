@@ -7,9 +7,10 @@ survey, or when spectra and catalog rows do not link up.
 
 Every spectrum gets an integer `_source_id`, and the catalog row it belongs to must have the
 same `_source_id`. The most important decision is therefore which link key you use, and you
-must use the same key on both the catalog side and the spectrum side. Ingest the catalog
-first; spectrum ingest then fills the catalog's `_spectrum_index` column (see
-[Catalog vs spectrum CLI flags](#catalog-vs-spectrum-cli-flags)).
+must use the same key on both the catalog side and the spectrum side. The workflow has
+three separate steps: ingest the catalog, ingest the spectra, then run
+`dl-rebuild-catalog-indices` once to fill the catalog's `_spectrum_index` column (see
+[Link spectra to the catalog](#link-spectra-to-the-catalog)).
 
 ## Ingest spectra
 
@@ -85,7 +86,31 @@ Common `dl-ingest-spectra` options:
 | `--wavelength-mode` | config, else `shared` | `shared` (one grid per tile) or `per_source` |
 | `--on-length-mismatch` | `error` | `error`, `pad` or `truncate` when a spectrum's pixel count differs from the tile's |
 | `--on-duplicate` | `skip` | `skip`, `error` or `append` when a `_source_id` already exists in a tile |
-| `--update-catalog` / `--no-update-catalog` | on | Patch `_spectrum_index` in the catalog after ingest |
+
+### Link spectra to the catalog
+
+Spectrum ingest writes only Zarr tiles; it never modifies the catalog. Once all spectrum
+ingest jobs for a survey have finished, link the catalog in one pass:
+
+```bash
+dl-rebuild-catalog-indices --config "$DATA_LAKE_CONFIG" --survey DESI_DR1 \
+  --kind spectrum --n-workers 16
+dl-validate-catalog-spectra-link --config "$DATA_LAKE_CONFIG" --survey DESI_DR1 --n-workers 16
+```
+
+The rebuild scans the Zarr tiles once, joins on `_source_id`, and rewrites only the catalog
+tiles whose `_spectrum_index` / `_spectrum_npix` change; re-running it on a linked catalog
+is fast. Run it again whenever spectra are added or tiles are replaced.
+
+We keep ingest and linking as separate commands because patching the catalog from inside
+every ingest run made large ingests slow: each batch or resubmitted job re-read and
+rewrote catalog tiles and `_metadata`, and ingest workers competed with catalog writes for
+I/O. One rebuild after ingest touches each catalog tile once, can be re-run safely after a
+failure, and keeps ingest jobs independent of the catalog.
+
+Until the rebuild runs, new spectra are not linked: extracts that resolve IDs through the
+catalog report them as missing, with a warning that names `dl-rebuild-catalog-indices`.
+Ingest commands print the exact rebuild command at the end when the survey has a catalog.
 
 ### 1-D spectrum readers reference
 
@@ -127,7 +152,7 @@ VANDELS, WiggleZ, VIPERS, VUDS and VVDS readers hash the spectrum filename, and 
 
 For SDSS/BOSS, DESI coadds, generic 1-D FITS and GAMA, `--link-id-col` (and sky keywords when
 headers differ from the defaults) selects which header value the reader uses, so set it to
-match your catalog. After ingest, `--update-catalog` patches `_spectrum_index` by joining on
+match your catalog. `dl-rebuild-catalog-indices` then fills `_spectrum_index` by joining on
 the catalog's `_source_id` (resolved from `catalog_info.json`); it does not reuse
 `--link-id-col`.
 
@@ -723,9 +748,8 @@ What the command does for you:
   run continues. At 10 000-file scale, a small percentage of corrupt inputs is normal.
 - **Logs to a file.** Logs go to `<lake>/spectra/<survey>/.ingest.log` (override with
   `--log-file`), so the terminal shows only the progress bar.
-- **Patches the catalog.** After ingest it fills `_spectrum_index` in the Parquet catalog by
-  scanning the Zarr tiles and joining on `_source_id`. Use `--no-update-catalog` to skip; the
-  step is skipped automatically if the survey has no catalog yet.
+- **Leaves the catalog alone.** Run `dl-rebuild-catalog-indices` once all batches are done
+  (see [Link spectra to the catalog](#link-spectra-to-the-catalog)).
 - **Rejects length mismatches.** There is no `--on-length-mismatch` flag; a spectrum whose
   pixel count differs from its tile is an error.
 
@@ -877,5 +901,5 @@ as described in [2dFGRS Slurm batch ingest](#2dfgrs-slurm-batch-ingest-300-k-fil
 - Use `--on-duplicate skip` when resuming (the writer caches IDs per open tile).
 
 Run long jobs under `tmux` or `nohup` so that oomd killing the terminal does not stop the
-ingest. To rebuild `_spectrum_index` manually after ingest, use `dl-rebuild-catalog-indices`
-(one Zarr scan plus one catalog pass; add `--n-workers` on large surveys).
+ingest. The catalog link step (`dl-rebuild-catalog-indices`) is a separate job with its own
+`--n-workers`, so it does not add to the ingest job's memory.

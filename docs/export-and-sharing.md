@@ -194,6 +194,7 @@ dl-extract-spectra-subset ... --format fits --fits-layout catalog \
 | `--keep-part-files` | off | Keep the temporary FITS part files after merging |
 | `--force-many-fits-parts` | off | Allow more than 100 FITS parts (hard maximum 10,000) |
 | `--with-catalog/--no-with-catalog` | on | Use the survey catalog for ID lookup and redshift |
+| `--tile-scan` | `auto` (default), `always`, `never` | When to scan Zarr tiles for IDs the catalog does not link (see below) |
 | `--missing` | `skip` (default), `error` | What to do with IDs not in the lake |
 | `--overwrite/--no-overwrite` | off | Replace an existing output |
 
@@ -339,9 +340,21 @@ writes stay contiguous. Use the returned `id_to_row` mapping (or the
 
 With a catalog attached (`catalog_accessor=` in Python, `--with-catalog` on the
 command line, the default), IDs are resolved through the catalog's
-`_spectrum_index` column in batched DuckDB queries; any IDs the catalog cannot
-resolve fall back to a vectorised scan of the spectrum tiles (one `_source_id`
-array read per tile). With `--no-with-catalog`, only the tile scan is used.
+`_spectrum_index` column in batched DuckDB queries. The `--tile-scan` option
+(`tile_scan=` in Python) controls when the spectrum tiles are scanned instead
+(one `_source_id` array read per tile):
+
+- `auto` (default): a catalog with `_spectrum_index` is authoritative. IDs it
+  does not link (`-1` or absent) are reported as missing, with a warning. Tiles
+  are scanned only with `--no-with-catalog`, without a catalog, or when the
+  catalog has no index column.
+- `always`: also scan tiles for IDs the catalog does not link. Use this when
+  spectra were ingested since the last `dl-rebuild-catalog-indices`, or better,
+  run `dl-rebuild-catalog-indices --kind spectrum` first.
+- `never`: never scan; unresolved IDs are missing.
+
+`dl-extract-cutout-subset` and `CutoutAccessor` follow the same rules with
+`_cutout_index`.
 
 The redshift written to the output (Zarr `redshift/`, Parquet `redshift`, FITS
 `Z`) comes from the survey catalog when one is attached. The column is
@@ -353,22 +366,20 @@ ingest. With `--no-with-catalog`, or when the catalog has no redshift column
 
 ## Update catalog with spectrum / cutout index
 
-`dl-ingest-spectra`, `dl-ingest-cutouts` and `dl-ingest-cutouts-from-list`
-write the `_spectrum_index` / `_cutout_index` columns into the catalog
-automatically after each run (pass `--no-update-catalog` to skip). The ID
-column is read from `catalog_info.json`, so surveys ingested with
-`--link-id-col TARGETID` or a composite key such as `TARGETID,SURVEY,PROGRAM`
-need no extra configuration.
-
-If spectra or cutouts were ingested without this step, backfill the index from
-the Zarr tiles already on disk (no FITS re-ingestion needed):
+Spectrum and cutout ingest write only Zarr tiles. After ingest, write the
+`_spectrum_index` / `_cutout_index` columns into the catalog from the Zarr
+tiles on disk with one `dl-rebuild-catalog-indices` run per kind (see
+[Link spectra to the catalog](ingest/spectra.md#link-spectra-to-the-catalog)
+for why this is a separate step). The ID column is read from
+`catalog_info.json`, so surveys ingested with `--link-id-col TARGETID` or a
+composite key such as `TARGETID,SURVEY,PROGRAM` need no extra configuration.
 
 ```bash
 # Register console scripts after pulling (once per env):
 uv sync --extra desi --extra dev
 
-dl-rebuild-catalog-indices --survey DESI_DR1 --kind spectrum
-dl-rebuild-catalog-indices --survey DESI_DR1 --kind cutout   # if cutouts exist
+dl-rebuild-catalog-indices --survey DESI_DR1 --kind spectrum --n-workers 16
+dl-rebuild-catalog-indices --survey DESI_DR1 --kind cutout --n-workers 16   # if cutouts exist
 
 # Without reinstalling, use the module directly:
 uv run python -m data_lake.ingest.update_catalog_indices --survey DESI_DR1 --kind spectrum
@@ -378,8 +389,9 @@ uv run python -m data_lake.ingest.update_catalog_indices --survey DESI_DR1 --kin
 pass it only to override that value. See
 [Validate and repair](validate-and-repair.md) for checking the result.
 
-From Python, if you already have a `source_id → index` mapping (as returned by
-the ingest functions):
+From Python, the same rebuild is `update_index_column_from_zarr_tiles(lake_root,
+survey_name, kind=...)`. If you already have a `source_id → index` mapping (as
+returned by the ingest functions) for a small top-up:
 
 ```python
 from data_lake.ingest.update_catalog_indices import update_index_column

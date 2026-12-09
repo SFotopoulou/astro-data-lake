@@ -183,6 +183,9 @@ class CutoutAccessor:
         Optional ``CatalogAccessor`` used for source_id → tile lookup.
         If provided it is preferred over healpy-based lookup (more accurate
         when sources span tile borders).
+    tile_scan:
+        ``"auto"`` (default), ``"always"`` or ``"never"``: when to scan Zarr
+        tiles for IDs the catalog does not link (see :mod:`data_lake.io.id_lookup`).
     """
 
     def __init__(
@@ -192,7 +195,11 @@ class CutoutAccessor:
         healpix_order: int | None = None,
         catalog_accessor=None,
         max_open_tiles: int | None = None,
+        tile_scan: str = "auto",
     ) -> None:
+        from data_lake.io.id_lookup import validate_tile_scan
+
+        self._tile_scan = validate_tile_scan(tile_scan)
         self.lake_root = Path(lake_root)
         self.survey_name = survey_name
         self._cutout_root = self.lake_root / "cutouts" / survey_name
@@ -299,14 +306,18 @@ class CutoutAccessor:
             scan_tile=self._scan_tile_for_ids,
             available_tiles=self.available_tiles,
             show_progress=show_progress,
+            tile_scan=self._tile_scan,
         )
 
     def _source_id_to_tile_and_local(self, source_id: int) -> tuple[int, int]:
         """Return (npix, local_index) for a given source_id."""
-        # Fast path: use catalog accessor which has _cutout_index stored
-        if self._catalog is not None:
-            npix, local_idx = self._catalog.get_tile_index(source_id)
-            return npix, local_idx
+        from data_lake.io.id_lookup import catalog_single_lookup
+
+        hit = catalog_single_lookup(
+            self._catalog, "cutout", source_id, tile_scan=self._tile_scan,
+        )
+        if hit is not None:
+            return hit
 
         # Slow path: search all open tiles, then all on-disk tiles
         for npix, idx_map in self._tile_indices.items():
@@ -362,9 +373,9 @@ class CutoutAccessor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Resolve many source IDs to ``(npix, local_index)`` arrays in one pass.
 
-        Uses one catalog scan per million IDs (when a catalog accessor is
-        attached) plus a tile scan for the rest.  Missing IDs get ``-1`` in
-        both arrays.  Pair with :meth:`get_image_at` / :meth:`get_cutout_at`
+        Uses one catalog scan per million IDs when a catalog accessor is
+        attached; tiles are scanned only as the ``tile_scan`` policy allows.
+        Missing IDs get ``-1`` in both arrays.  Pair with :meth:`get_image_at` / :meth:`get_cutout_at`
         instead of calling :meth:`get_cutout` per source.
         """
         ids = np.asarray(source_ids, dtype=np.int64).ravel()
