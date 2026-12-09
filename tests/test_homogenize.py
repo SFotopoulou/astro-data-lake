@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +16,11 @@ from data_lake.discovery.areas import make_area, save_area
 from data_lake.discovery.region import Region
 from data_lake.discovery import tile_index as ti
 from data_lake.discovery.selection import selection_from_region
-from data_lake.homogenize.engine import _homogenize_source_columns, homogenize_catalog
+from data_lake.homogenize.engine import (
+    _homogenize_source_columns,
+    _iter_tile_results,
+    homogenize_catalog,
+)
 from data_lake.homogenize.registry import load_transform, validate_transform_schema
 from data_lake.homogenize.transforms import (
     TransformRule,
@@ -381,6 +387,65 @@ class TestHomogenizeCatalog:
         assert result.check_only
         assert result.resolution["n_applied"] >= 1
         assert not (lake / "products" / "ALLWISE_ab_check").exists()
+
+    def test_multi_tile_parallel_writes_every_tile(self, tmp_path: Path) -> None:
+        lake = tmp_path / "lake"
+        healpix_order = 5
+        npix_list = list(range(12))
+        for npix in npix_list:
+            _write_wise_tile(lake, healpix_order, npix, w1=10.0 + npix)
+        ti.write_tile_index(lake, "ALLWISE", "catalog")
+        sel = selection_from_region(
+            lake, "ALLWISE", Region.from_npix(npix_list, healpix_order),
+        )
+        result = homogenize_catalog(
+            lake, "ALLWISE", "phot_ab_v1", sel,
+            materialize_as="ALLWISE_ab_multi", n_workers=3,
+        )
+        assert result.n_tiles_written == len(npix_list)
+        assert result.n_rows == 2 * len(npix_list)
+
+
+class TestIterTileResults:
+    def test_ordered_and_bounded(self) -> None:
+        lock = threading.Lock()
+        live = 0
+        peak = 0
+
+        def work(npix: int):
+            nonlocal live, peak
+            with lock:
+                live += 1
+                peak = max(peak, live)
+            time.sleep(0.002 * (npix % 3))
+            with lock:
+                live -= 1
+            return npix, None, []
+
+        consumed = []
+        for n, _, _ in _iter_tile_results(work, list(range(40)), 4):
+            consumed.append(n)
+        assert consumed == list(range(40))
+        assert peak <= 4
+
+    def test_bounded_submission_ahead_of_consumer(self) -> None:
+        submitted = []
+        lock = threading.Lock()
+
+        def work(npix: int):
+            with lock:
+                submitted.append(npix)
+            return npix, None, []
+
+        it = _iter_tile_results(work, list(range(100)), 2)
+        next(it)
+        time.sleep(0.05)
+        assert len(submitted) <= 2 * 2 + 1
+        it.close()
+
+    def test_serial(self) -> None:
+        out = [r[0] for r in _iter_tile_results(lambda n: (n, None, []), [3, 1, 2], 1)]
+        assert out == [3, 1, 2]
 
 
 def _write_minimal_lake_config(lake: Path) -> Path:

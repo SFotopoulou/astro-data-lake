@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -258,6 +260,87 @@ def _homogenize_source_columns(
     return out
 
 
+_TileResult = tuple[int, pa.Table | None, list[dict[str, Any]]]
+_IN_FLIGHT_FACTOR = 2
+
+
+def _iter_tile_results(
+    work: Callable[[int], _TileResult],
+    npix_list: Sequence[int],
+    workers: int,
+    *,
+    desc: str | None = None,
+) -> Iterator[_TileResult]:
+    """Yield ``work(npix)`` in *npix_list* order with at most ``2 × workers`` tiles in memory."""
+    progress = None
+    if desc is not None:
+        try:
+            from tqdm.auto import tqdm
+
+            progress = tqdm(total=len(npix_list), unit="tile", desc=desc)
+        except ImportError:
+            pass
+    try:
+        if workers <= 1 or len(npix_list) <= 1:
+            for npix in npix_list:
+                yield work(npix)
+                if progress is not None:
+                    progress.update(1)
+            return
+        max_in_flight = workers * _IN_FLIGHT_FACTOR
+        todo = iter(npix_list)
+        pending: deque[Future[_TileResult]] = deque()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                for npix in islice(todo, max_in_flight):
+                    pending.append(pool.submit(work, npix))
+                while pending:
+                    result = pending.popleft().result()
+                    for npix in islice(todo, 1):
+                        pending.append(pool.submit(work, npix))
+                    yield result
+                    if progress is not None:
+                        progress.update(1)
+            finally:
+                for fut in pending:
+                    fut.cancel()
+    finally:
+        if progress is not None:
+            progress.close()
+
+
+def _write_homogenized_tiles(
+    results: Iterable[_TileResult],
+    *,
+    out_root: Path,
+    out_schema: pa.Schema,
+    healpix_order: int,
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Write each non-empty tile as it arrives; return ``(n_tiles, n_rows, lineage)``."""
+    n_tiles = 0
+    n_rows = 0
+    lineage: list[dict[str, Any]] = []
+    hp_col = f"_healpix_order{healpix_order}"
+    for n, table, lin in results:
+        if table is None or n == 0:
+            continue
+        table = prepare_homogenize_tile(table, out_schema)
+        npix_val = int(table.column(hp_col)[0].as_py())
+        tile_dir = out_root / healpix_dir(healpix_order, npix_val)
+        tile_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            table,
+            tile_dir / f"Npix={npix_val}.parquet",
+            compression="zstd",
+            compression_level=_ZSTD_LEVEL,
+        )
+        n_rows += n
+        n_tiles += 1
+        if lin and not lineage:
+            lineage = lin
+    return n_tiles, n_rows, lineage
+
+
 def _homogenize_tile(
     npix: int,
     *,
@@ -460,10 +543,6 @@ def homogenize_catalog(
         passthrough=passthrough_cols,
     )
     t0 = time.perf_counter()
-    n_rows = 0
-    n_tiles = 0
-    all_lineage: list[dict[str, Any]] = []
-
     workers = max(1, min(n_workers, _MAX_WORKERS, len(npix_list) or 1))
 
     def _work(npix: int) -> tuple[int, pa.Table | None, list[dict[str, Any]]]:
@@ -480,54 +559,15 @@ def homogenize_catalog(
             keep_native=False,
         )
 
-    results: list[tuple[int, pa.Table | None, list[dict[str, Any]]]] = []
-    if workers <= 1 or len(npix_list) <= 1:
-        tile_iter = npix_list
-        if show_progress:
-            try:
-                from tqdm.auto import tqdm
-
-                tile_iter = tqdm(npix_list, unit="tile", desc=f"homogenize {materialize_as}")
-            except ImportError:
-                pass
-        for npix in tile_iter:
-            results.append(_work(npix))
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_work, npix) for npix in npix_list]
-            if show_progress:
-                try:
-                    from tqdm.auto import tqdm
-
-                    for fut in tqdm(
-                        as_completed(futures), total=len(futures),
-                        unit="tile", desc=f"homogenize {materialize_as}",
-                    ):
-                        results.append(fut.result())
-                except ImportError:
-                    for fut in as_completed(futures):
-                        results.append(fut.result())
-            else:
-                for fut in as_completed(futures):
-                    results.append(fut.result())
-
-    for n, table, lin in results:
-        if table is None or n == 0:
-            continue
-        table = prepare_homogenize_tile(table, out_schema)
-        npix_val = int(table.column(f"_healpix_order{healpix_order}")[0].as_py())
-        tile_dir = out_root / healpix_dir(healpix_order, npix_val)
-        tile_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(
-            table,
-            tile_dir / f"Npix={npix_val}.parquet",
-            compression="zstd",
-            compression_level=_ZSTD_LEVEL,
-        )
-        n_rows += n
-        n_tiles += 1
-        if lin and not all_lineage:
-            all_lineage = lin
+    n_tiles, n_rows, all_lineage = _write_homogenized_tiles(
+        _iter_tile_results(
+            _work, npix_list, workers,
+            desc=f"homogenize {materialize_as}" if show_progress else None,
+        ),
+        out_root=out_root,
+        out_schema=out_schema,
+        healpix_order=healpix_order,
+    )
 
     _write_product_info(
         out_root,
@@ -634,9 +674,6 @@ def homogenize_product(
     rules = resolution.applied
     out_schema = build_homogenize_product_schema(source_schema, rules)
     t0 = time.perf_counter()
-    n_rows = 0
-    n_tiles = 0
-    all_lineage: list[dict[str, Any]] = []
     workers = max(1, min(n_workers, _MAX_WORKERS, len(npix_list) or 1))
 
     def _work(npix: int) -> tuple[int, pa.Table | None, list[dict[str, Any]]]:
@@ -653,54 +690,15 @@ def homogenize_product(
             keep_native=True,
         )
 
-    results: list[tuple[int, pa.Table | None, list[dict[str, Any]]]] = []
-    if workers <= 1 or len(npix_list) <= 1:
-        tile_iter = npix_list
-        if show_progress:
-            try:
-                from tqdm.auto import tqdm
-
-                tile_iter = tqdm(npix_list, unit="tile", desc=f"homogenize {materialize_as}")
-            except ImportError:
-                pass
-        for npix in tile_iter:
-            results.append(_work(npix))
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_work, npix) for npix in npix_list]
-            if show_progress:
-                try:
-                    from tqdm.auto import tqdm
-
-                    for fut in tqdm(
-                        as_completed(futures), total=len(futures),
-                        unit="tile", desc=f"homogenize {materialize_as}",
-                    ):
-                        results.append(fut.result())
-                except ImportError:
-                    for fut in as_completed(futures):
-                        results.append(fut.result())
-            else:
-                for fut in as_completed(futures):
-                    results.append(fut.result())
-
-    for n, table, lin in results:
-        if table is None or n == 0:
-            continue
-        table = prepare_homogenize_tile(table, out_schema)
-        npix_val = int(table.column(f"_healpix_order{healpix_order}")[0].as_py())
-        tile_dir = out_root / healpix_dir(healpix_order, npix_val)
-        tile_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(
-            table,
-            tile_dir / f"Npix={npix_val}.parquet",
-            compression="zstd",
-            compression_level=_ZSTD_LEVEL,
-        )
-        n_rows += n
-        n_tiles += 1
-        if lin and not all_lineage:
-            all_lineage = lin
+    n_tiles, n_rows, all_lineage = _write_homogenized_tiles(
+        _iter_tile_results(
+            _work, npix_list, workers,
+            desc=f"homogenize {materialize_as}" if show_progress else None,
+        ),
+        out_root=out_root,
+        out_schema=out_schema,
+        healpix_order=healpix_order,
+    )
 
     _write_product_info(
         out_root,
