@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`dl-gather` modality extract** (spectra/cutouts) attaches the base survey catalog when present, so IDs are resolved via its index columns instead of scanning every Zarr tile.
 - **`dl-homogenize` catalog engine** (`homogenize_catalog`, `homogenize_product`) held every output tile in memory until the whole product was done. Each tile is now written as soon as it is ready, with at most `2 × n_workers` tiles in flight, so peak memory no longer grows with the product size. Tiles are processed in Npix order, so the recorded lineage is deterministic.
 - **`dl-homogenize --ids`** rebuilt a Python list and hash set of the whole ID selection for every tile. The IDs are now sorted once and each tile is filtered on Arrow with a binary search before conversion to Polars. Synthetic benchmark (1M IDs, 20k-row tile): 72 ms → 0.6 ms per tile.
+- **`dl-extract-catalog --target-list … --target-id-col`** (single-file output) loaded the whole extract into memory to attach the target-list identity columns. Parquet and CSV extracts are now joined in DuckDB straight from the file to a sibling file that then replaces the original, so only the target-list bridge is held in memory. FITS / VOTable keep the in-memory join, bounded by the row budget.
 
 ### Changed
 

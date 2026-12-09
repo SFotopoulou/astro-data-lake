@@ -221,35 +221,29 @@ def apply_bridge_to_catalog_file(
     Returns ``(path_written, n_rows_after, n_cols_after, attached_columns)``.
     Raises ``ValueError`` when the extract has no ``_source_id`` join key
     (callers should include ``_source_id`` in ``-c`` / auto-inject it).
-    """
-    import pyarrow.parquet as pq
 
+    Parquet and CSV extracts are streamed through DuckDB (only *bridge* is held
+    in memory); FITS / VOTable are already bounded by the in-memory row budget.
+    """
     from data_lake.export.catalog_extract import (
         infer_output_format,
         write_catalog_extract,
     )
 
+    output = Path(output)
     fmt = infer_output_format(output, output_format)  # type: ignore[arg-type]
-    if fmt == "parquet":
-        extract = pq.read_table(str(output))
-    elif fmt == "csv":
-        import pyarrow.csv as pacsv
-
-        extract = pacsv.read_csv(str(output))
-    else:
-        from astropy.table import Table
-
-        from data_lake.ingest.fits_to_parquet import _astropy_table_to_arrow
-
-        # FITS/VOTable may be big-endian; ingest converter byteswaps for Arrow.
-        extract = _astropy_table_to_arrow(Table.read(str(output)))
-
-    if "_source_id" not in extract.column_names:
-        raise ValueError(
-            f"Cannot attach target-id columns to {output.name}: extract has no "
-            f"_source_id join key. Include _source_id in -c (dl-extract-catalog "
-            f"auto-adds it when --target-list is set)."
+    if fmt in ("parquet", "csv"):
+        return _stream_bridge_into_file(
+            output, bridge, fmt=fmt, via_crossmatch=via_crossmatch,
         )
+
+    from astropy.table import Table
+
+    from data_lake.ingest.fits_to_parquet import _astropy_table_to_arrow
+
+    # FITS/VOTable may be big-endian; ingest converter byteswaps for Arrow.
+    extract = _astropy_table_to_arrow(Table.read(str(output)))
+    _require_join_key(extract.column_names, output)
 
     before = set(extract.column_names)
     merged = attach_bridge_to_table(
@@ -258,6 +252,69 @@ def apply_bridge_to_catalog_file(
     attached = tuple(n for n in merged.column_names if n not in before)
     write_catalog_extract(merged, output, output_format=fmt)
     return output, merged.num_rows, merged.num_columns, attached
+
+
+def _require_join_key(columns: Sequence[str], output: Path, join_key: str = "_source_id") -> None:
+    if join_key not in columns:
+        raise ValueError(
+            f"Cannot attach target-id columns to {output.name}: extract has no "
+            f"{join_key} join key. Include {join_key} in -c (dl-extract-catalog "
+            f"auto-adds it when --target-list is set)."
+        )
+
+
+def _stream_bridge_into_file(
+    output: Path,
+    bridge: "pa.Table",
+    *,
+    fmt: str,
+    via_crossmatch: bool,
+    join_key: str = "_source_id",
+) -> tuple[Path, int, int, tuple[str, ...]]:
+    """Left-join *bridge* onto a Parquet / CSV extract file without loading the extract."""
+    import os
+
+    from data_lake.io.duckdb_limits import connect as connect_duckdb
+    from data_lake.io.duckdb_limits import extract_duckdb_limits
+
+    reader = "read_parquet($src)" if fmt == "parquet" else "read_csv($src, header=true)"
+    copy_opts = (
+        "FORMAT PARQUET, COMPRESSION ZSTD" if fmt == "parquet" else "HEADER, DELIMITER ','"
+    )
+    params = {"src": str(output.resolve())}
+    con = connect_duckdb(":memory:", extract_duckdb_limits())
+    try:
+        columns = [
+            row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {reader}", params).fetchall()
+        ]
+        _require_join_key(columns, output, join_key)
+        prepared = prepare_bridge_columns(bridge, columns, via_crossmatch=via_crossmatch)
+        identity_cols = [n for n in prepared.column_names if n != join_key]
+        if bridge.num_rows == 0 or not identity_cols:
+            n_rows = int(con.execute(f"SELECT count(*) FROM {reader}", params).fetchone()[0])
+            return output, n_rows, len(columns), ()
+
+        con.register("bridge_tbl", prepared)
+        id_select = ", ".join(f"b.{_sql_ident(n)}" for n in identity_cols)
+        key = _sql_ident(join_key)
+        tmp = output.with_name(f".{output.name}.bridge-tmp")
+        try:
+            n_rows = int(con.execute(
+                f"""
+                COPY (
+                    SELECT e.*, {id_select}
+                    FROM {reader} e
+                    LEFT JOIN bridge_tbl b ON e.{key} = b.{key}
+                ) TO $dst ({copy_opts})
+                """,
+                {**params, "dst": str(tmp.resolve())},
+            ).fetchone()[0])
+            os.replace(tmp, output)
+        finally:
+            tmp.unlink(missing_ok=True)
+    finally:
+        con.close()
+    return output, n_rows, len(columns) + len(identity_cols), tuple(identity_cols)
 
 
 def resolve_target_bridge(
