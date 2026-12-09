@@ -23,6 +23,7 @@ environment variable, or by editing the module.
 | `CUTOUT_CHUNKS_PER_SHARD` | 1024 | Cutout image-stack Zarr shards |
 | `ZSTD_INGEST` / `ZSTD_GATHER` / `ZSTD_COMPACT` | 3 / 7 / 9 | Catalog and crossmatch tiles; gather products; `compact()` |
 | `DEFAULT_FITS_CHUNK_ROWS` | 50 000 | Catalog-FITS export chunking (`--fits-chunk-rows`) |
+| `TABLE_EXPORT_MAX_ROWS` | 10 000 000 | Row budget for single-file FITS / VOTable `dl-extract-catalog` output (env `DATA_LAKE_TABLE_EXPORT_MAX_ROWS`) |
 | `MAX_PARALLEL_WORKERS_CAP` | 64 | Homogenize / extract worker-pool ceiling |
 | `EXTRACT_TILE_WORKERS` | 4 | Parallel tile workers for `dl-extract-catalog --output-dir` and multi-tile spectra/cutout extracts |
 | `CROSSMATCH_DENSE_TILE_WARN` | 50 000 | `dl-crossmatch` warns when one survey-A tile has more sources than this |
@@ -107,7 +108,9 @@ scan for IDs the catalog cannot resolve. Avoid loops over `get_spectrum(id)` /
   IDs (`_healpix_order{N}`), then projects only those tiles. Prefer Parquet/CSV
   output (DuckDB `COPY`); `--limit` under `engine=auto` uses the tile engine so
   it can stop early without a global `ORDER BY`. FITS/VOTable lake exports go
-  through a temp Parquet pass.
+  through a temp Parquet pass and are then built in memory by astropy, so they
+  are refused above `TABLE_EXPORT_MAX_ROWS`; the extract stops as soon as the
+  budget is passed. Use Parquet or CSV for larger selections.
 - Build crossmatch association tables once and join them in DuckDB or Polars,
   instead of re-running positional matching inside analysis loops.
 

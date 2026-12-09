@@ -88,6 +88,23 @@ ZSTD_COMPACT: int = 9
 # Re-exported name kept stable for callers; value lives with FITS module too.
 DEFAULT_FITS_CHUNK_ROWS: int = 50_000
 
+TABLE_EXPORT_MAX_ROWS: int = 10_000_000
+"""Row budget for single-file FITS / VOTable catalog extracts, which astropy builds
+fully in memory.  Larger extracts are refused; write Parquet (or CSV) instead.
+Override with ``$DATA_LAKE_TABLE_EXPORT_MAX_ROWS``."""
+
+
+def table_export_max_rows() -> int:
+    """Resolve the FITS / VOTable row budget (env override, then knob)."""
+    import os
+
+    raw = os.environ.get("DATA_LAKE_TABLE_EXPORT_MAX_ROWS", "").strip()
+    try:
+        n = int(raw) if raw else int(TABLE_EXPORT_MAX_ROWS)
+    except ValueError:
+        n = int(TABLE_EXPORT_MAX_ROWS)
+    return max(1, n)
+
 # ---------------------------------------------------------------------------
 # Misc caps reused in multiple places
 # ---------------------------------------------------------------------------

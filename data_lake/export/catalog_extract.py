@@ -76,6 +76,35 @@ _LARGE_OUTPUT_ROW_WARN = 5_000_000
 _FITS_STREAM_BATCH_ROWS = 1_000_000
 _TARGET_IDS_RELATION = "extract_target_ids"
 _OUTPUT_DIR_QUEUE_FACTOR = 4
+_IN_MEMORY_FORMATS: tuple[str, ...] = ("fits", "votable")
+
+
+class TableExportBudgetError(ValueError):
+    """A FITS / VOTable extract exceeds the in-memory row budget."""
+
+
+def _check_table_export_budget(n_rows: int, fmt: OutputFormat | None) -> None:
+    from data_lake.knobs import table_export_max_rows
+
+    if fmt not in _IN_MEMORY_FORMATS:
+        return
+    budget = table_export_max_rows()
+    if n_rows > budget:
+        raise TableExportBudgetError(
+            f"{fmt.upper()} extract exceeds {budget:,} rows ({n_rows:,}+ selected); "
+            f"{fmt.upper()} is built fully in memory. Write .parquet (or .csv), or "
+            "narrow the selection; raise $DATA_LAKE_TABLE_EXPORT_MAX_ROWS only if "
+            "the node has the memory."
+        )
+
+
+def _budget_checked(chunks: Iterable[pa.Table], fmt: OutputFormat | None) -> Iterator[pa.Table]:
+    """Pass *chunks* through, failing as soon as the running row count exceeds the budget."""
+    n_rows = 0
+    for chunk in chunks:
+        n_rows += chunk.num_rows
+        _check_table_export_budget(n_rows, fmt)
+        yield chunk
 
 
 @contextmanager
@@ -1301,8 +1330,12 @@ def _stream_lake_via_duckdb(
         return ExtractResult(n_rows=0, column_names=out_names, output=output)
 
     files = [str(Path(p).resolve()) for p in tile_paths]
-    convert_after = output_format in ("fits", "votable")
+    convert_after = output_format in _IN_MEMORY_FORMATS
     copy_format: OutputFormat = "parquet" if convert_after else output_format
+    if convert_after:
+        from data_lake.knobs import table_export_max_rows
+
+        select_sql = f"SELECT * FROM ({select_sql}) LIMIT {table_export_max_rows() + 1}"
 
     with _extract_staging_dir() as tmp:
         copy_target = (
@@ -1343,6 +1376,7 @@ def _stream_lake_via_duckdb(
                 con.close()
 
         if convert_after:
+            _check_table_export_budget(n_rows, output_format)
             write_catalog_extract_from_parquet(
                 copy_target, output, output_format=output_format,
             )
@@ -1617,13 +1651,18 @@ def write_catalog_extract_from_parquet(
     *,
     output_format: OutputFormat | None = None,
 ) -> int:
-    """Convert a Parquet extract to CSV/FITS/VOTable without loading huge tables at once."""
+    """Convert a Parquet extract to CSV, FITS or VOTable.
+
+    CSV streams in batches.  FITS and VOTable are built fully in memory by astropy,
+    so they are refused above :func:`data_lake.knobs.table_export_max_rows`
+    (:class:`TableExportBudgetError`).
+    """
     parquet_path = Path(parquet_path)
     output = Path(output)
     fmt = infer_output_format(output, output_format)
     pf = pq.ParquetFile(parquet_path)
     n_rows = pf.metadata.num_rows or 0
-    _warn_large_non_parquet(n_rows, fmt)
+    _check_output_size(n_rows, fmt)
 
     if fmt == "parquet":
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1910,15 +1949,18 @@ def _stream_lake_tile_by_tile(
         tiles, mapping, catalog_root=catalog_root,
     ) if tiles else None
 
-    if output_format in ("fits", "votable"):
+    if output_format in _IN_MEMORY_FORMATS:
         with _extract_staging_dir() as tmp:
             tmp_pq = _staging_parquet_path(tmp, output)
             n_rows = _write_chunks_to_parquet(
-                _iter_lake_extract_chunks(
-                    catalog_root,
-                    tiles,
-                    mapping,
-                    **chunk_kwargs,
+                _budget_checked(
+                    _iter_lake_extract_chunks(
+                        catalog_root,
+                        tiles,
+                        mapping,
+                        **chunk_kwargs,
+                    ),
+                    output_format,
                 ),
                 tmp_pq,
                 schema=unified_schema,
@@ -2197,7 +2239,8 @@ def infer_output_format(path: Path, explicit: OutputFormat | None) -> OutputForm
     return "parquet"
 
 
-def _warn_large_non_parquet(n_rows: int, fmt: OutputFormat) -> None:
+def _check_output_size(n_rows: int, fmt: OutputFormat) -> None:
+    _check_table_export_budget(n_rows, fmt)
     if fmt != "parquet" and n_rows >= _LARGE_OUTPUT_ROW_WARN:
         log.warning(
             "%d rows to %s may be slow or fail; prefer Parquet or --output-dir tiles.",
@@ -2216,7 +2259,7 @@ def write_catalog_extract(
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     fmt = infer_output_format(output, output_format)
-    _warn_large_non_parquet(table.num_rows, fmt)
+    _check_output_size(table.num_rows, fmt)
 
     if fmt == "parquet":
         pq.write_table(table, str(output), compression="zstd", compression_level=_ZSTD_LEVEL)
@@ -2735,31 +2778,34 @@ def cli(
         else None
     )
 
-    result = extract_catalog(
-        output=output,
-        specs=column_specs,
-        all_columns=all_columns,
-        paths=all_paths or None,
-        lake_root=lake_root,
-        survey=survey,
-        output_dir=output_dir,
-        healpix_order=healpix_order,
-        valid_sky_only=valid_sky_only,
-        ra_col=ra_col,
-        dec_col=dec_col,
-        add_input_path=add_input_path,
-        output_format=fmt,
-        engine=engine.lower(),  # type: ignore[arg-type]
-        streaming=streaming,
-        batch_rows=batch_rows,
-        show_progress=show_progress,
-        require_homogenized=require_homogenized,
-        write_homogenize_provenance=not no_homogenize_provenance,
-        where_sql=where_sql,
-        row_limit=row_limit,
-        source_ids=source_ids,
-        region=region,
-    )
+    try:
+        result = extract_catalog(
+            output=output,
+            specs=column_specs,
+            all_columns=all_columns,
+            paths=all_paths or None,
+            lake_root=lake_root,
+            survey=survey,
+            output_dir=output_dir,
+            healpix_order=healpix_order,
+            valid_sky_only=valid_sky_only,
+            ra_col=ra_col,
+            dec_col=dec_col,
+            add_input_path=add_input_path,
+            output_format=fmt,
+            engine=engine.lower(),  # type: ignore[arg-type]
+            streaming=streaming,
+            batch_rows=batch_rows,
+            show_progress=show_progress,
+            require_homogenized=require_homogenized,
+            write_homogenize_provenance=not no_homogenize_provenance,
+            where_sql=where_sql,
+            row_limit=row_limit,
+            source_ids=source_ids,
+            region=region,
+        )
+    except TableExportBudgetError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     n_rows_echo: int | None = None
     n_cols_echo: int | None = None

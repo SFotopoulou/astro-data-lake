@@ -855,6 +855,53 @@ class TestExtractFromLake:
             tbl = Table(hdul[1].data)
         assert int(tbl["TARGETID"][0]) == 42
 
+    @pytest.mark.parametrize("engine", ["tiles", "duckdb"])
+    @pytest.mark.parametrize("suffix", [".fits", ".vot"])
+    def test_lake_in_memory_format_row_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, suffix: str,
+    ) -> None:
+        from data_lake.export.catalog_extract import TableExportBudgetError
+
+        lake = tmp_path / "lake"
+        tile_dir = lake / "catalogs" / "S" / "Norder=5" / "Dir=0"
+        tile_dir.mkdir(parents=True)
+        for npix in (1, 2):
+            pq.write_table(
+                pa.table({"TARGETID": pa.array([npix * 10, npix * 10 + 1], type=pa.int64())}),
+                tile_dir / f"Npix={npix}.parquet",
+            )
+        (lake / "catalogs" / "S" / "catalog_info.json").write_text(
+            '{"healpix_order": 5, "ra_column": "ra", "dec_column": "dec", '
+            '"link_id_mode": "sequential", "total_rows": 4}',
+        )
+        kwargs = dict(specs=["TARGETID"], lake_root=lake, survey="S", engine=engine)
+
+        monkeypatch.setenv("DATA_LAKE_TABLE_EXPORT_MAX_ROWS", "3")
+        out = tmp_path / f"big{suffix}"
+        with pytest.raises(TableExportBudgetError, match="exceeds 3 rows"):
+            extract_catalog(output=out, **kwargs)
+        assert not out.exists()
+        parquet_out = tmp_path / "big.parquet"
+        assert extract_catalog(output=parquet_out, **kwargs).n_rows == 4
+
+        monkeypatch.setenv("DATA_LAKE_TABLE_EXPORT_MAX_ROWS", "4")
+        assert extract_catalog(output=tmp_path / f"ok{suffix}", **kwargs).n_rows == 4
+
+    def test_write_catalog_extract_row_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from data_lake.export.catalog_extract import (
+            TableExportBudgetError,
+            write_catalog_extract,
+        )
+
+        monkeypatch.setenv("DATA_LAKE_TABLE_EXPORT_MAX_ROWS", "1")
+        table = pa.table({"a": [1, 2]})
+        with pytest.raises(TableExportBudgetError):
+            write_catalog_extract(table, tmp_path / "t.fits")
+        write_catalog_extract(table, tmp_path / "t.csv")
+        assert (tmp_path / "t.csv").is_file()
+
     def test_lake_fits_nullable_string_column(self, tmp_path: Path) -> None:
         """Nullable Arrow strings must export to FITS without mixed object dtypes."""
         from astropy.table import Table
