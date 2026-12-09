@@ -24,9 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+import numpy as np
+
 from data_lake.discovery import tile_index as ti
 from data_lake.discovery.region import Region
-from data_lake.io.catalog import CatalogAccessor
+from data_lake.io.catalog import ID_SCAN_CHUNK, CatalogAccessor
 from data_lake.schema_registry import MODALITY_CATALOG
 
 log = logging.getLogger(__name__)
@@ -83,34 +85,35 @@ def selection_from_region(
 def selection_from_ids(
     lake_root: Path | str,
     base_survey: str,
-    source_ids: Sequence[int],
+    source_ids: Sequence[int] | np.ndarray,
+    *,
+    batch_size: int = ID_SCAN_CHUNK,
 ) -> BaseSelection:
     """Base selection from an explicit list of source-ids.
 
     Looks up the tile (``_healpix_order<N>``) of each id to bound downstream
-    reads.
+    reads. IDs are deduplicated and semi-joined against the catalog, one scan
+    per *batch_size* unique IDs.
     """
-    ids = [int(s) for s in source_ids]
-    if not ids:
-        with CatalogAccessor(lake_root, base_survey) as acc:
-            return BaseSelection(base_survey, acc.healpix_order, set(), [])
+    ids = np.asarray(source_ids, dtype=np.int64).ravel()
     with CatalogAccessor(lake_root, base_survey) as acc:
+        if ids.size == 0:
+            return BaseSelection(base_survey, acc.healpix_order, set(), [])
         hp_col = _base_hp_column(acc)
         sid_col = acc.link_id_column
+        found: list[np.ndarray] = []
         npix: set[int] = set()
-        found: list[int] = []
-        # Chunk the IN (...) to keep SQL manageable for large id lists.
-        for start in range(0, len(ids), 10_000):
-            chunk = ids[start : start + 10_000]
-            id_csv = ", ".join(str(i) for i in chunk)
+        for ids_table in acc._id_tables(ids, batch_size):
             sql = (
-                f"SELECT {sid_col}, {hp_col} FROM catalog "
-                f"WHERE {sid_col} IN ({id_csv})"
+                f'SELECT "{sid_col}", "{hp_col}" FROM catalog '
+                f'WHERE "{sid_col}" IN (SELECT id FROM {ids_table})'
             )
-            for sid_raw, npix_raw in acc._con.execute(sql).fetchall():
-                found.append(int(sid_raw))
-                npix.add(int(npix_raw))
-        return BaseSelection(base_survey, acc.healpix_order, npix, found)
+            rows = acc._con.execute(sql).fetchnumpy()
+            sids, pix = (np.asarray(col, dtype=np.int64) for col in rows.values())
+            found.append(sids)
+            npix.update(np.unique(pix).tolist())
+        all_found = np.concatenate(found) if found else np.empty(0, dtype=np.int64)
+        return BaseSelection(base_survey, acc.healpix_order, npix, all_found.tolist())
 
 
 def selection_from_where(
@@ -186,20 +189,26 @@ def read_ids_file(path: str | Path, id_col: str | None = None) -> list[int]:
 
         delimiter = "\t" if suffix == ".tsv" else ","
         parse_options = pacsv.ParseOptions(delimiter=delimiter)
-        # ID CSVs are typically small; read once then select the column.
-        table = pacsv.read_csv(str(path), parse_options=parse_options)
-        names = table.column_names
+        with pacsv.open_csv(str(path), parse_options=parse_options) as reader:
+            names = reader.schema.names
         if id_col is not None:
             if id_col not in names:
                 raise KeyError(f"column {id_col!r} not in {path} (have {names})")
             col = id_col
         else:
             col = _guess_id_column(names)
+        table = pacsv.read_csv(
+            str(path),
+            parse_options=parse_options,
+            convert_options=pacsv.ConvertOptions(include_columns=[col]),
+        )
     else:
         raise ValueError(f"unsupported id file type {suffix!r}; use .parquet or .csv")
 
-    arr = table.column(col)
-    return [int(v) for v in arr.to_pylist() if v is not None]
+    import pyarrow.compute as pc
+
+    arr = pc.cast(table.column(col).drop_null(), "int64")
+    return arr.to_numpy().tolist()
 
 
 def _guess_id_column(names: Iterable[str]) -> str:

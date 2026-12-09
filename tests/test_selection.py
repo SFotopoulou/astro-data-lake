@@ -79,6 +79,23 @@ class TestSelectionFromIds:
         assert sorted(sel.source_ids) == [1, 3]
         assert sel.npix == {sid_npix[1], sid_npix[3]}
 
+    def test_batches_duplicates_and_missing(self, tmp_path: Path) -> None:
+        lake = tmp_path / "lake"
+        sid_npix = _write_base(lake, "BASE", 5)
+        ids = np.array([3, 1, 999, 3, 2, 1], dtype=np.int64)
+        sel = selection_from_ids(lake, "BASE", ids, batch_size=1)
+        assert sorted(sel.source_ids) == [1, 2, 3]
+        assert sel.npix == set(sid_npix.values())
+        one_batch = selection_from_ids(lake, "BASE", ids.tolist())
+        assert sorted(one_batch.source_ids) == [1, 2, 3]
+        assert one_batch.npix == sel.npix
+
+    def test_empty(self, tmp_path: Path) -> None:
+        lake = tmp_path / "lake"
+        _write_base(lake, "BASE", 5)
+        sel = selection_from_ids(lake, "BASE", [])
+        assert sel.source_ids == [] and sel.npix == set()
+
 
 class TestSelectionFromWhere:
     def test_predicate_base_only(self, tmp_path: Path) -> None:
@@ -128,3 +145,8 @@ class TestReadIdsFile:
         p = tmp_path / "ids.csv"
         p.write_text("name,sid\na,1\nb,2\n")
         assert read_ids_file(p, id_col="sid") == [1, 2]
+
+    def test_csv_guessed_col_skips_nulls(self, tmp_path: Path) -> None:
+        p = tmp_path / "ids.csv"
+        p.write_text("name,source_id,mag\na,5,1.0\nb,,2.0\nc,7,3.0\n")
+        assert read_ids_file(p) == [5, 7]
