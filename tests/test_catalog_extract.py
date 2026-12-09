@@ -681,6 +681,63 @@ class TestExtractFromLake:
         assert (out_dir / "Norder=5" / "Dir=0" / "Npix=1.parquet").is_file()
         assert (out_dir / "Norder=5" / "Dir=0" / "Npix=2.parquet").is_file()
 
+    @pytest.mark.parametrize("mode", ["ids", "where"])
+    def test_output_dir_parallel_reuses_one_connection_per_thread(
+        self, tmp_path: Path, monkeypatch, mode: str,
+    ) -> None:
+        from data_lake.export import catalog_extract as ce
+
+        lake = tmp_path / "lake"
+        tile_dir = lake / "catalogs" / "MANY" / "Norder=5" / "Dir=0"
+        tile_dir.mkdir(parents=True)
+        n_tiles = 12
+        for npix in range(n_tiles):
+            ids = [npix * 10 + k for k in range(5)]
+            pq.write_table(
+                pa.table({
+                    "_source_id": pa.array(ids, type=pa.int64()),
+                    "ra": pa.array([float(npix)] * 5, type=pa.float64()),
+                    "dec": pa.array([0.0] * 5, type=pa.float64()),
+                    "mag": pa.array([float(k) for k in range(5)], type=pa.float64()),
+                }),
+                tile_dir / f"Npix={npix}.parquet",
+            )
+        (lake / "catalogs" / "MANY" / "catalog_info.json").write_text(
+            '{"healpix_order": 5, "ra_column": "ra", "dec_column": "dec", '
+            '"link_id_mode": "sequential", "link_id_column": "_source_id", "total_rows": 60}',
+        )
+        monkeypatch.setenv("DATA_LAKE_EXTRACT_TILE_WORKERS", "3")
+        opened: list[int] = []
+        real_connect = ce._connect_extract_duckdb
+
+        def _counting_connect(*args, **kwargs):
+            opened.append(1)
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(ce, "_connect_extract_duckdb", _counting_connect)
+        if mode == "ids":
+            kw = dict(source_ids=np.array(
+                [npix * 10 + 3 for npix in range(n_tiles)], dtype=np.int64,
+            ))
+        else:
+            kw = dict(where_sql="mag = 3")
+        out_dir = tmp_path / "out"
+        result = extract_catalog(
+            output_dir=out_dir,
+            specs=["_source_id", "mag"],
+            lake_root=lake,
+            survey="MANY",
+            engine="tiles",
+            **kw,
+        )
+        assert 1 <= len(opened) <= 3
+        got = sorted(
+            v for p in out_dir.rglob("Npix=*.parquet")
+            for v in pq.read_table(p).column("_source_id").to_pylist()
+        )
+        assert got == sorted(npix * 10 + 3 for npix in range(n_tiles))
+        assert result.n_rows == n_tiles
+
     def test_lake_tile_read_avoids_hive_partition_merge(self, tmp_path: Path) -> None:
         """Reading under Norder=/Dir= must not merge partition columns into the export."""
         lake = tmp_path / "lake"

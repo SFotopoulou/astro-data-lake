@@ -75,6 +75,7 @@ _SKY_DEC_ALIASES = ("dec", "dec_deg", "decdeg", "dej2000", "dec_obj")
 _LARGE_OUTPUT_ROW_WARN = 5_000_000
 _FITS_STREAM_BATCH_ROWS = 1_000_000
 _TARGET_IDS_RELATION = "extract_target_ids"
+_OUTPUT_DIR_QUEUE_FACTOR = 4
 
 
 @contextmanager
@@ -465,16 +466,56 @@ def _prepare_source_id_filter(
     return ids, predicate, link_col
 
 
-def _register_target_ids(connection, source_ids: np.ndarray) -> None:
-    """Register *source_ids* as ``extract_target_ids(id)`` on a DuckDB connection."""
-    connection.register(
-        _TARGET_IDS_RELATION,
-        pa.table({"id": pa.array(np.asarray(source_ids, dtype=np.int64), type=pa.int64())}),
-    )
+def _target_ids_table(source_ids: "np.ndarray | pa.Table") -> pa.Table:
+    if isinstance(source_ids, pa.Table):
+        return source_ids
+    return pa.table({"id": pa.array(np.asarray(source_ids, dtype=np.int64), type=pa.int64())})
+
+
+def _register_target_ids(connection, source_ids: "np.ndarray | pa.Table") -> None:
+    """Register *source_ids* as ``extract_target_ids(id)`` on a DuckDB connection.
+
+    Pass a prebuilt table (:func:`_target_ids_table`) when registering the
+    same IDs on several connections; registration itself is zero-copy.
+    """
+    connection.register(_TARGET_IDS_RELATION, _target_ids_table(source_ids))
+
+
+class _PerThreadExtractDuckDB:
+    """One extract DuckDB connection per worker thread, reused across tiles.
+
+    DuckDB connections are not safe for concurrent use, so threads never share
+    one; but opening a connection and registering the target IDs per *tile*
+    costs O(n_ids) each time, which dominates large ``--output-dir`` extracts.
+    """
+
+    def __init__(self, source_ids: np.ndarray | None, *, n_workers: int) -> None:
+        import threading
+
+        self._ids = None if source_ids is None else _target_ids_table(source_ids)
+        self._n_workers = n_workers
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all: list[Any] = []
+
+    def get(self):
+        con = getattr(self._local, "con", None)
+        if con is None:
+            con = _connect_extract_duckdb(self._ids, n_workers=self._n_workers)
+            self._local.con = con
+            with self._lock:
+                self._all.append(con)
+        return con
+
+    def close(self) -> None:
+        with self._lock:
+            cons, self._all = self._all, []
+        for con in cons:
+            con.close()
 
 
 def _connect_extract_duckdb(
-    source_ids: np.ndarray | None,
+    source_ids: "np.ndarray | pa.Table | None",
     *,
     n_workers: int = 1,
 ):
@@ -1587,30 +1628,25 @@ def _write_one_output_dir_tile(
     ra_col: str | None,
     dec_col: str | None,
     where_sql: str | None,
-    source_ids: np.ndarray | None,
     id_predicate: str | None,
-    n_workers: int = 1,
+    connections: _PerThreadExtractDuckDB | None,
 ) -> tuple[int, Path | None]:
     """Project one tile into ``output_dir``; return ``(n_rows, out_path|None)``."""
     duckdb_con = None
-    try:
-        if where_sql is not None or id_predicate is not None:
-            duckdb_con = _connect_extract_duckdb(source_ids, n_workers=n_workers)
-        chunk = _tile_extract_chunk(
-            tile_path,
-            mapping,
-            src_cols=src_cols,
-            valid_sky_only=valid_sky_only,
-            ra_col=ra_col,
-            dec_col=dec_col,
-            where_sql=where_sql,
-            remaining_limit=None,
-            duckdb_con=duckdb_con,
-            id_predicate=id_predicate,
-        )
-    finally:
-        if duckdb_con is not None:
-            duckdb_con.close()
+    if (where_sql is not None or id_predicate is not None) and connections is not None:
+        duckdb_con = connections.get()
+    chunk = _tile_extract_chunk(
+        tile_path,
+        mapping,
+        src_cols=src_cols,
+        valid_sky_only=valid_sky_only,
+        ra_col=ra_col,
+        dec_col=dec_col,
+        where_sql=where_sql,
+        remaining_limit=None,
+        duckdb_con=duckdb_con,
+        id_predicate=id_predicate,
+    )
     if chunk.num_rows == 0:
         return 0, None
     rel = tile_path.relative_to(catalog_root)
@@ -1664,7 +1700,7 @@ def _stream_lake_tile_by_tile(
         output_dir.mkdir(parents=True, exist_ok=True)
         n_workers = _extract_tile_worker_count(row_limit=row_limit)
         if n_workers > 1 and row_limit is None:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
             from data_lake.io.duckdb_limits import extract_duckdb_limits
 
@@ -1675,40 +1711,53 @@ def _stream_lake_tile_by_tile(
             )
             n_rows = 0
             n_written_tiles = 0
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                futures = [
-                    pool.submit(
-                        _write_one_output_dir_tile,
-                        tile_path,
-                        catalog_root=catalog_root,
-                        output_dir=output_dir,
-                        mapping=mapping,
-                        src_cols=src_cols,
-                        valid_sky_only=valid_sky_only,
-                        ra_col=ra_col,
-                        dec_col=dec_col,
-                        where_sql=where_sql,
-                        source_ids=source_ids,
-                        id_predicate=id_predicate,
-                        n_workers=n_workers,
-                    )
-                    for tile_path in tiles
-                ]
-                iterator = as_completed(futures)
-                if show_progress:
-                    try:
-                        from tqdm.auto import tqdm
+            pbar: Any = None
+            if show_progress:
+                try:
+                    from tqdm.auto import tqdm
 
-                        iterator = tqdm(
-                            iterator, total=len(futures), unit="tile", desc="extract",
-                        )
-                    except ImportError:
-                        pass
-                for fut in iterator:
-                    rows, out_path = fut.result()
-                    n_rows += rows
-                    if out_path is not None:
-                        n_written_tiles += 1
+                    pbar = tqdm(total=len(tiles), unit="tile", desc="extract")
+                except ImportError:
+                    pass
+            connections = _PerThreadExtractDuckDB(source_ids, n_workers=n_workers)
+            tile_iter = iter(tiles)
+            max_in_flight = n_workers * _OUTPUT_DIR_QUEUE_FACTOR
+            try:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    pending: set[Any] = set()
+                    while True:
+                        while len(pending) < max_in_flight:
+                            tile_path = next(tile_iter, None)
+                            if tile_path is None:
+                                break
+                            pending.add(pool.submit(
+                                _write_one_output_dir_tile,
+                                tile_path,
+                                catalog_root=catalog_root,
+                                output_dir=output_dir,
+                                mapping=mapping,
+                                src_cols=src_cols,
+                                valid_sky_only=valid_sky_only,
+                                ra_col=ra_col,
+                                dec_col=dec_col,
+                                where_sql=where_sql,
+                                id_predicate=id_predicate,
+                                connections=connections,
+                            ))
+                        if not pending:
+                            break
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            rows, out_path = fut.result()
+                            n_rows += rows
+                            if out_path is not None:
+                                n_written_tiles += 1
+                            if pbar is not None:
+                                pbar.update(1)
+            finally:
+                connections.close()
+                if pbar is not None:
+                    pbar.close()
         else:
             n_rows = 0
             n_written_tiles = 0
