@@ -28,6 +28,7 @@ import time
 import shutil
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -159,6 +160,15 @@ class _SubsetExtractionPlan:
     ivar_dtype: Any
     mask_dtype: Any
     src_wcs: dict[str, Any]
+
+    @cached_property
+    def source_ids(self) -> np.ndarray:
+        """All planned source IDs in tile order (int64; built once per plan)."""
+        return np.fromiter(
+            (sid for items in self.by_tile.values() for _, sid in items),
+            dtype=np.int64,
+            count=self.n_written,
+        )
 
 
 def _decode_meta(raw: bytes | np.ndarray) -> dict[str, Any]:
@@ -701,14 +711,6 @@ class SpectrumAccessor:
             src_wcs=src_wcs,
         )
 
-    @staticmethod
-    def _source_ids_in_plan(plan: _SubsetExtractionPlan) -> np.ndarray:
-        """All source IDs that will be written for this extraction plan."""
-        sids: list[int] = []
-        for items in plan.by_tile.values():
-            sids.extend(int(sid) for _, sid in items)
-        return np.asarray(sids, dtype=np.int64)
-
     def _build_catalog_redshift_map(
         self,
         plan: _SubsetExtractionPlan,
@@ -723,7 +725,7 @@ class SpectrumAccessor:
                 ", ".join(("Z", "ZCOSMO", "REDSHIFT", "...")),
             )
             return None
-        sids = self._source_ids_in_plan(plan)
+        sids = plan.source_ids
         z_map = self._catalog.columns_for_source_ids(sids, [self._catalog.redshift_column])
         log.info(
             "Redshift for %d spectra from catalog column %r.",
@@ -741,7 +743,7 @@ class SpectrumAccessor:
 
         if self._catalog is None:
             return [], {}, ""
-        sids = self._source_ids_in_plan(plan)
+        sids = plan.source_ids
         cols, maps = load_link_id_column_maps(self._catalog, sids)
         mode = getattr(self._catalog, "link_id_mode", "") or ""
         return cols, maps, mode
