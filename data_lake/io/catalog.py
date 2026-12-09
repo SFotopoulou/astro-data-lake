@@ -36,6 +36,7 @@ from data_lake.ingest.fits_to_parquet import (
 from data_lake.healpix_order import require_healpix_order
 from data_lake.io.duckdb_limits import connect as connect_duckdb
 from data_lake.io.duckdb_limits import parquet_metadata_cache_default
+from data_lake.io.id_lookup import SourceIdColumns, sorted_source_id_columns
 from data_lake.schema_registry import catalog_schema_source, resolve_catalog_root
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ ReturnFormat = Literal["polars", "astropy", "arrow"]
 
 ID_SCAN_CHUNK = 1_000_000
 """Source IDs per catalog scan in batched ID lookups (8 bytes each in memory)."""
+
+_LOOKUP_ID = "__lookup_source_id__"
 
 
 def _quote_sql_ident(name: str) -> str:
@@ -190,6 +193,48 @@ class CatalogAccessor:
         available = set(self.columns)
         return [p for p in parts if p in available]
 
+    def columns_for_source_ids(
+        self,
+        source_ids: Sequence[int] | np.ndarray,
+        columns: Sequence[str],
+        *,
+        batch_size: int = ID_SCAN_CHUNK,
+    ) -> SourceIdColumns:
+        """Catalog *columns* for *source_ids* as a sorted Arrow lookup (absent IDs omitted).
+
+        Results stay in Arrow; use :meth:`SourceIdColumns.take` to align them
+        with any ID order.  *batch_size* is the number of IDs per catalog scan.
+        """
+        cols = [c for c in columns if c]
+        missing = [c for c in cols if c not in self.columns]
+        if missing:
+            raise KeyError(
+                f"Column(s) {missing!r} not in catalog {self.survey_name!r}. "
+                f"Available: {self.columns[:30]}"
+            )
+        sid_sql = _quote_sql_ident(self._link_id_column)
+        select = ", ".join(
+            [f"{sid_sql} AS {_quote_sql_ident(_LOOKUP_ID)}"]
+            + [_quote_sql_ident(c) for c in cols]
+        )
+        parts: list[pa.Table] = []
+        for ids_table in self._id_tables(source_ids, batch_size):
+            parts.append(self._con.execute(
+                f"SELECT {select} FROM catalog "
+                f"WHERE {sid_sql} IN (SELECT id FROM {ids_table})"
+            ).to_arrow_table())
+        if parts:
+            table = pa.concat_tables(parts, promote_options="permissive")
+        else:
+            table = pa.table(
+                {_LOOKUP_ID: pa.array([], type=pa.int64())}
+                | {c: pa.array([], type=self.schema.field(c).type) for c in cols}
+            )
+        table = table.set_column(
+            0, _LOOKUP_ID, pc.cast(table.column(0), pa.int64()),
+        )
+        return sorted_source_id_columns(table, _LOOKUP_ID)
+
     def values_for_source_ids(
         self,
         source_ids: Sequence[int] | np.ndarray,
@@ -199,34 +244,15 @@ class CatalogAccessor:
     ) -> dict[str, dict[int, object]]:
         """Return ``{column: {source_id: value}}`` for the requested columns.
 
-        Used by spectrum/cutout subset extract to embed native link-id
-        columns (e.g. ``TARGETID``, ``SURVEY``, ``PROGRAM``) alongside
-        ``_source_id`` so exported Zarr/HDF5 files are self-contained.
+        Convenience wrapper over :meth:`columns_for_source_ids`; prefer that
+        for large ID lists (no Python object per ID).
         *batch_size* is the number of IDs per catalog scan.
         """
         cols = [c for c in columns if c]
         if not cols:
             return {}
-        missing = [c for c in cols if c not in self.columns]
-        if missing:
-            raise KeyError(
-                f"Column(s) {missing!r} not in catalog {self.survey_name!r}. "
-                f"Available: {self.columns[:30]}"
-            )
-
-        out: dict[str, dict[int, object]] = {c: {} for c in cols}
-        sid_sql = _quote_sql_ident(self._link_id_column)
-        col_sql = ", ".join(_quote_sql_ident(c) for c in cols)
-        for ids_table in self._id_tables(source_ids, batch_size):
-            sql = (
-                f"SELECT {sid_sql}, {col_sql} FROM catalog "
-                f"WHERE {sid_sql} IN (SELECT id FROM {ids_table})"
-            )
-            for row in self._con.execute(sql).fetchall():
-                sid = int(row[0])
-                for i, col in enumerate(cols):
-                    out[col][sid] = row[i + 1]
-        return out
+        lookup = self.columns_for_source_ids(source_ids, cols, batch_size=batch_size)
+        return {c: lookup.to_dict(c) for c in cols}
 
     def _id_tables(
         self,
@@ -645,17 +671,12 @@ class CatalogAccessor:
                 f"Available columns include: {self.columns[:20]}"
             )
 
-        sid_sql = _quote_sql_ident(self._link_id_column)
-        z_sql = _quote_sql_ident(zcol)
-        out: dict[int, float] = {}
-        for ids_table in self._id_tables(source_ids, batch_size):
-            sql = (
-                f"SELECT {sid_sql}, {z_sql} FROM catalog "
-                f"WHERE {sid_sql} IN (SELECT id FROM {ids_table})"
-            )
-            for sid_raw, z_raw in self._con.execute(sql).fetchall():
-                out[int(sid_raw)] = float(z_raw)
-        return out
+        lookup = self.columns_for_source_ids(source_ids, [zcol], batch_size=batch_size)
+        z = pc.cast(lookup.table.column(zcol), pa.float64())
+        return dict(zip(
+            lookup.ids.tolist(),
+            z.to_numpy(zero_copy_only=False).tolist(),
+        ))
 
     def get_tile_index(
         self,

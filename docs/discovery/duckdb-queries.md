@@ -15,7 +15,11 @@ print(cat.link_id_column)          # e.g. "TARGETID"
 
 z = cat.redshifts_for_source_ids(target_ids)                  # {id: redshift}
 vals = cat.values_for_source_ids(target_ids, ["MAG_G", "MAG_R"])  # {column: {id: value}}
+mags = cat.columns_for_source_ids(target_ids, ["MAG_G"]).take("MAG_G", target_ids)  # Arrow, aligned
 ```
+
+For millions of IDs prefer `columns_for_source_ids`: the dict helpers create
+Python objects for every ID and value.
 
 IDs are values of the catalog's `link_id_column`. Duplicates are ignored.
 
@@ -28,11 +32,12 @@ to `healpix_order` from `catalog_info.json`.
 | Method | Returns | How IDs are passed |
 |--------|---------|--------------------|
 | `redshifts_for_source_ids(ids)` | `{id: z}` | Registered ID table, chunked |
+| `columns_for_source_ids(ids, columns)` | `SourceIdColumns` (sorted IDs + Arrow table; `.take(col, ids)` aligns to any order) | Registered ID table, chunked |
 | `values_for_source_ids(ids, columns)` | `{column: {id: value}}` | Registered ID table, chunked |
 | `get_sources_by_id_in_healpix_pixels(ids, npixels, columns=None)` | Table (Polars by default) | Registered ID table, chunked; reads only the listed tiles |
 | `get_sources_by_id(ids, columns=None)` | Table (Polars by default) | Registered ID table, chunked; scans the whole survey |
 
-All four methods deduplicate the IDs, register them as a one-column DuckDB table in chunks of
+All five methods deduplicate the IDs, register them as a one-column DuckDB table in chunks of
 1,000,000 (`ID_SCAN_CHUNK`, about 8 MB per chunk), and semi-join against it, so each chunk costs
 one catalog scan. Override the chunk size with `batch_size=`. When you already know which tiles
 the IDs live in, `get_sources_by_id_in_healpix_pixels` reads only those files:

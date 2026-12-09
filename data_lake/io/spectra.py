@@ -40,7 +40,7 @@ import zarr.codecs
 
 from data_lake.ingest.fits_to_parquet import healpix_dir
 from data_lake.ingest.fits_to_spectra_zarr import _META_DTYPE
-from data_lake.io.id_lookup import lookup_to_arrays as _lookup_to_arrays
+from data_lake.io.id_lookup import SourceIdColumns, lookup_to_arrays as _lookup_to_arrays
 from data_lake.knobs import DEFAULT_FITS_CHUNK_ROWS, DEFAULT_CHUNKS_PER_SHARD
 
 log = logging.getLogger(__name__)
@@ -712,8 +712,8 @@ class SpectrumAccessor:
     def _build_catalog_redshift_map(
         self,
         plan: _SubsetExtractionPlan,
-    ) -> dict[int, float] | None:
-        """Load redshifts from the survey catalog when available."""
+    ) -> SourceIdColumns | None:
+        """Load redshifts from the survey catalog when available (sorted Arrow lookup)."""
         if self._catalog is None:
             return None
         if self._catalog.redshift_column is None:
@@ -724,7 +724,7 @@ class SpectrumAccessor:
             )
             return None
         sids = self._source_ids_in_plan(plan)
-        z_map = self._catalog.redshifts_for_source_ids(sids)
+        z_map = self._catalog.columns_for_source_ids(sids, [self._catalog.redshift_column])
         log.info(
             "Redshift for %d spectra from catalog column %r.",
             len(z_map),
@@ -749,7 +749,7 @@ class SpectrumAccessor:
     @staticmethod
     def _redshift_batch_for_sources(
         sorted_sids: np.ndarray,
-        z_map: dict[int, float] | None,
+        z_map: SourceIdColumns | None,
         meta_seq,
     ) -> np.ndarray:
         """Per-row redshift: catalog map when provided, else spectrum tile meta.
@@ -758,10 +758,11 @@ class SpectrumAccessor:
         a raw zarr array of structured byte buffers decoded via ``_decode_meta``.
         """
         if z_map is not None:
-            return np.array(
-                [z_map.get(int(s), np.nan) for s in sorted_sids.tolist()],
-                dtype=np.float32,
-            )
+            import pyarrow as pa
+            import pyarrow.compute as pc
+
+            z = z_map.take(z_map.column_names[0], sorted_sids)
+            return pc.cast(z, pa.float32()).to_numpy(zero_copy_only=False)
         z_batch = np.empty(len(sorted_sids), dtype=np.float32)
         for i, item in enumerate(meta_seq):
             if isinstance(item, dict):
@@ -789,7 +790,7 @@ class SpectrumAccessor:
         items: Sequence[tuple[int, int]],
         *,
         plan: _SubsetExtractionPlan,
-        z_map: dict[int, float] | None,
+        z_map: SourceIdColumns | None,
         flux_scale: float | None,
         per_source: bool,
     ):
@@ -859,7 +860,7 @@ class SpectrumAccessor:
         plan: _SubsetExtractionPlan,
         *,
         show_progress: bool,
-        z_map: dict[int, float] | None = None,
+        z_map: SourceIdColumns | None = None,
         flux_scale: float | None = None,
         n_workers: int | None = None,
     ):
@@ -945,7 +946,7 @@ class SpectrumAccessor:
         plan: _SubsetExtractionPlan,
         *,
         show_progress: bool,
-        z_map: dict[int, float] | None = None,
+        z_map: SourceIdColumns | None = None,
         flux_scale: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, int]]:
         """Read all subset rows into contiguous numpy arrays (catalog FITS / Parquet)."""

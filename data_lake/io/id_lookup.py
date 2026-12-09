@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -52,6 +53,62 @@ def sorted_id_mask(sorted_ids: np.ndarray, values: "pa.Array | pa.ChunkedArray")
     pos = np.searchsorted(sorted_ids, vals)
     np.minimum(pos, sorted_ids.size - 1, out=pos)
     return (sorted_ids[pos] == vals) & valid
+
+
+@dataclass(frozen=True)
+class SourceIdColumns:
+    """Catalog column values keyed by sorted unique ``_source_id`` (Arrow, no per-ID objects).
+
+    Row *i* of :attr:`table` belongs to ``ids[i]``.  Build with
+    :meth:`CatalogAccessor.columns_for_source_ids`.
+    """
+
+    ids: np.ndarray
+    table: "pa.Table"
+
+    def __len__(self) -> int:
+        return int(self.ids.size)
+
+    @property
+    def column_names(self) -> list[str]:
+        return list(self.table.column_names)
+
+    def take(self, name: str, source_ids: np.ndarray) -> "pa.Array":
+        """Values of *name* for *source_ids* (any order, repeats allowed); null when absent."""
+        return self.take_columns([name], source_ids)[name]
+
+    def take_columns(self, names: Sequence[str], source_ids: np.ndarray) -> dict[str, "pa.Array"]:
+        """Like :meth:`take` for several columns, resolving positions once."""
+        import pyarrow as pa
+
+        sids = np.asarray(source_ids, dtype=np.int64)
+        if self.ids.size == 0 or sids.size == 0:
+            return {n: pa.nulls(sids.size, type=self.table.schema.field(n).type) for n in names}
+        pos = np.searchsorted(self.ids, sids)
+        np.minimum(pos, self.ids.size - 1, out=pos)
+        found = self.ids[pos] == sids
+        indices = pa.array(pos) if found.all() else pa.array(pos, mask=~found)
+        return {n: self.table.column(n).take(indices).combine_chunks() for n in names}
+
+    def to_dict(self, name: str) -> dict[int, object]:
+        """``{source_id: value}`` for *name* (Python objects; small lookups only)."""
+        return dict(zip(self.ids.tolist(), self.table.column(name).to_pylist()))
+
+
+def sorted_source_id_columns(table: "pa.Table", id_column: str) -> SourceIdColumns:
+    """Sort *table* by *id_column*, drop null and repeated IDs (first kept)."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    table = table.filter(pc.is_valid(table.column(id_column)))
+    ids = table.column(id_column).to_numpy().astype(np.int64, copy=False)
+    order = np.argsort(ids, kind="stable")
+    ids = ids[order]
+    keep = np.ones(ids.size, dtype=bool)
+    keep[1:] = ids[1:] != ids[:-1]
+    rows = order[keep]
+    values = table.drop_columns([id_column]).take(pa.array(rows)).combine_chunks()
+    return SourceIdColumns(ids=ids[keep], table=values)
 
 
 def _index_columns(kind: ModalityKind, healpix_order: int) -> tuple[str, str, str]:
