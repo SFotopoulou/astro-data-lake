@@ -2501,6 +2501,67 @@ def _filter_table_exclude_ids(table: pa.Table, col: str, exclude: set[int]) -> p
     return table.filter(pa.array(keep, type=pa.bool_()))
 
 
+def _int64_object_ids(col: "pa.ChunkedArray | pa.Array") -> tuple[np.ndarray, np.ndarray] | None:
+    """``(storage_ids, valid)`` for an integer ID column, matching :func:`normalize_object_id`.
+
+    Signed integers keep their value; ``uint64`` keeps its bit pattern.  Returns
+    ``None`` for non-integer columns (callers fall back to per-value normalisation).
+    """
+    import pyarrow.compute as pc
+
+    arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+    if not pa.types.is_integer(arr.type):
+        return None
+    valid = arr.is_valid().to_numpy(zero_copy_only=False)
+    values = pc.fill_null(arr, 0).to_numpy(zero_copy_only=False)
+    if values.dtype == np.uint64:
+        values = values.view(np.int64)
+    return values.astype(np.int64, copy=False), valid
+
+
+def _merge_int_id_tables(
+    existing: pa.Table,
+    incoming: pa.Table,
+    *,
+    sid_col: str,
+    on_duplicate_id: DuplicateIdMode,
+) -> pa.Table | None:
+    """Vectorised :func:`_merge_tile_tables` dedup for integer ID columns; ``None`` otherwise."""
+    ex = _int64_object_ids(existing.column(sid_col))
+    inc = _int64_object_ids(incoming.column(sid_col))
+    if ex is None or inc is None:
+        return None
+    ex_vals, ex_valid = ex
+    inc_vals, inc_valid = inc
+    inc_in_existing = inc_valid & _sorted_member(np.sort(ex_vals[ex_valid]), inc_vals)
+    if inc_in_existing.any():
+        if on_duplicate_id == "error":
+            overlap = np.unique(inc_vals[inc_in_existing])
+            sample = overlap[:5].tolist()
+            raise ValueError(
+                f"Duplicate object ID(s) when appending catalog tile: "
+                f"{overlap.size} overlap(s), e.g. {sample}"
+                f"{'…' if overlap.size > 5 else ''}"
+            )
+        if on_duplicate_id == "skip":
+            incoming = incoming.filter(pa.array(~inc_in_existing))
+            if incoming.num_rows == 0:
+                return existing
+        else:  # last
+            drop = ex_valid & _sorted_member(np.sort(inc_vals[inc_valid]), ex_vals)
+            existing = existing.filter(pa.array(~drop))
+    return pa.concat_tables([existing, incoming])
+
+
+def _sorted_member(sorted_ids: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """Boolean mask of *values* present in *sorted_ids* (sorted int64, repeats allowed)."""
+    if sorted_ids.size == 0:
+        return np.zeros(values.size, dtype=bool)
+    pos = np.searchsorted(sorted_ids, values)
+    np.minimum(pos, sorted_ids.size - 1, out=pos)
+    return sorted_ids[pos] == values
+
+
 def _merge_tile_tables(
     existing: pa.Table,
     incoming: pa.Table,
@@ -2526,6 +2587,10 @@ def _merge_tile_tables(
         )
     if sid_col is None:
         return pa.concat_tables([existing, incoming])
+
+    fast = _merge_int_id_tables(existing, incoming, sid_col=sid_col, on_duplicate_id=on_duplicate_id)
+    if fast is not None:
+        return fast
 
     existing_ids = _object_ids_from_column(existing, sid_col)
     incoming_ids = _object_ids_from_column(incoming, sid_col)

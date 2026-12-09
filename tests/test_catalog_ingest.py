@@ -1619,3 +1619,39 @@ class TestObjectIdFromFitsHeaderComposite:
 
         with pytest.raises(KeyError, match="PROGRAM"):
             object_id_from_fits_header(hdr, "TARGETID,SURVEY,PROGRAM")
+
+
+@pytest.mark.parametrize("id_type", [pa.int64(), pa.int32()])
+@pytest.mark.parametrize("mode", ["skip", "last"])
+def test_merge_tile_tables_int_fast_path_matches_normalised(
+    monkeypatch: pytest.MonkeyPatch, id_type: pa.DataType, mode: str,
+) -> None:
+    import data_lake.ingest.fits_to_parquet as ftp
+
+    rng = np.random.default_rng(3)
+    def _table(n: int, seed_rows: int) -> pa.Table:
+        vals = [None if i % 17 == 0 else int(v) for i, v in enumerate(rng.integers(0, 60, n))]
+        return pa.table({
+            "OBJID": pa.array(vals, type=id_type),
+            "row": pa.array(np.arange(seed_rows, seed_rows + n)),
+        })
+
+    existing, incoming = _table(120, 0), _table(80, 1000)
+    fast = ftp._merge_tile_tables(existing, incoming, sid_col="OBJID", on_duplicate_id=mode)
+    monkeypatch.setattr(ftp, "_merge_int_id_tables", lambda *a, **k: None)
+    slow = ftp._merge_tile_tables(existing, incoming, sid_col="OBJID", on_duplicate_id=mode)
+    assert fast.column("row").to_pylist() == slow.column("row").to_pylist()
+
+
+def test_merge_tile_tables_int_fast_path_error() -> None:
+    from data_lake.ingest.fits_to_parquet import _merge_tile_tables
+
+    existing = pa.table({"OBJID": pa.array([1, 2, 3], type=pa.int64())})
+    incoming = pa.table({"OBJID": pa.array([3, 4, None], type=pa.int64())})
+    with pytest.raises(ValueError, match=r"1 overlap\(s\), e.g. \[3\]"):
+        _merge_tile_tables(existing, incoming, sid_col="OBJID", on_duplicate_id="error")
+    merged = _merge_tile_tables(
+        existing, pa.table({"OBJID": pa.array([4, None], type=pa.int64())}),
+        sid_col="OBJID", on_duplicate_id="error",
+    )
+    assert merged.column("OBJID").to_pylist() == [1, 2, 3, 4, None]
