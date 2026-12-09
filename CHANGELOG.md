@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`dl-homogenize --ids`** rebuilt a Python list and hash set of the whole ID selection for every tile. The IDs are now sorted once and each tile is filtered on Arrow with a binary search before conversion to Polars. Synthetic benchmark (1M IDs, 20k-row tile): 72 ms → 0.6 ms per tile.
 - **`dl-extract-catalog --target-list … --target-id-col`** (single-file output) loaded the whole extract into memory to attach the target-list identity columns. Parquet and CSV extracts are now joined in DuckDB straight from the file to a sibling file that then replaces the original, so only the target-list bridge is held in memory. FITS / VOTable keep the in-memory join, bounded by the row budget.
 - **Spectrum / cutout subset extracts** (`dl-extract-spectra-subset`, `dl-extract-cutout-subset`, `extract_subset_to_*`) built a Python dict entry per extracted ID for catalog redshifts and embedded link-id columns. They now use a sorted Arrow lookup aligned with `searchsorted`. Synthetic benchmark (1M IDs, two link-id columns): 1.9 s → 0.8 s, Python heap 347 MB → 57 MB. `redshifts_for_source_ids` returns `nan` for null catalog redshifts instead of raising `TypeError`.
+- **`dl-extract-catalog --target-list` early exit** (tile engine, `--output-dir`) tracked not-yet-seen targets as a Python `set` updated from `to_pylist()` per tile. It now uses the sorted ID array with a seen mask. 2M targets: 181 MB → 32 MB tracking memory, slightly faster.
 
 ### Changed
 

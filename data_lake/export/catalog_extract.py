@@ -512,6 +512,38 @@ class _SortedIdFilter:
         return sorted_id_mask(self.ids, values)
 
 
+class _PendingIds:
+    """Target IDs not yet seen in the scan: sorted array + seen mask (no Python set per ID)."""
+
+    def __init__(self, source_ids: np.ndarray) -> None:
+        self._ids = np.unique(np.asarray(source_ids, dtype=np.int64))
+        self._seen = np.zeros(self._ids.size, dtype=bool)
+        self._remaining = int(self._ids.size)
+
+    def __bool__(self) -> bool:
+        return self._remaining > 0
+
+    def __len__(self) -> int:
+        return self._remaining
+
+    def mark(self, values: "pa.Array | pa.ChunkedArray") -> None:
+        if not self._remaining or len(values) == 0:
+            return
+        arr = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+        arr = pc.drop_null(arr)
+        if len(arr) == 0:
+            return
+        # Sorted, unique queries make searchsorted cache-friendly and the count exact.
+        vals = np.unique(pc.cast(arr, pa.int64()).to_numpy(zero_copy_only=False))
+        pos = np.searchsorted(self._ids, vals)
+        np.minimum(pos, self._ids.size - 1, out=pos)
+        hit = pos[self._ids[pos] == vals]
+        newly = hit[~self._seen[hit]]
+        if newly.size:
+            self._seen[newly] = True
+            self._remaining -= int(newly.size)
+
+
 def _sorted_id_filter(
     tiles: Sequence[Path],
     source_ids: np.ndarray | None,
@@ -1504,11 +1536,11 @@ def _iter_lake_extract_chunks(
 
     # Early-exit once every target ID has been seen (target-list only; --where
     # can select rows beyond the ID set so we keep scanning).
-    pending_ids: set[int] | None = None
+    pending_ids: _PendingIds | None = None
     track_out: str | None = None
     work_mapping = list(mapping)
     if source_ids is not None and where_sql is None and link_col is not None:
-        pending_ids = {int(x) for x in np.asarray(source_ids, dtype=np.int64).tolist()}
+        pending_ids = _PendingIds(source_ids)
         if not any(src == link_col for src, _ in work_mapping):
             track_out = "__extract_sid__"
             work_mapping.append((link_col, track_out))
@@ -1540,8 +1572,7 @@ def _iter_lake_extract_chunks(
             )
             if chunk.num_rows > 0:
                 if pending_ids is not None and track_out is not None and track_out in chunk.column_names:
-                    seen = chunk.column(track_out).to_pylist()
-                    pending_ids.difference_update(int(v) for v in seen if v is not None)
+                    pending_ids.mark(chunk.column(track_out))
                 if track_out == "__extract_sid__" and track_out in chunk.column_names:
                     chunk = chunk.drop_columns([track_out])
                 if remaining is not None:
@@ -1894,11 +1925,9 @@ def _stream_lake_tile_by_tile(
                     pass
             duckdb_con = None
             remaining = row_limit
-            pending_ids: set[int] | None = None
+            pending_ids: _PendingIds | None = None
             if source_ids is not None and where_sql is None and link_col is not None:
-                pending_ids = {
-                    int(x) for x in np.asarray(source_ids, dtype=np.int64).tolist()
-                }
+                pending_ids = _PendingIds(source_ids)
             try:
                 if where_sql is not None or remaining is not None or id_predicate is not None:
                     duckdb_con = _connect_extract_duckdb(source_ids)
@@ -1925,18 +1954,10 @@ def _stream_lake_tile_by_tile(
                     if pending_ids is not None and link_col is not None:
                         # Best-effort: only when the projected chunk still has the link col.
                         if link_col in chunk.column_names:
-                            pending_ids.difference_update(
-                                int(v)
-                                for v in chunk.column(link_col).to_pylist()
-                                if v is not None
-                            )
+                            pending_ids.mark(chunk.column(link_col))
                         elif any(out == link_col for _, out in mapping):
                             out_name = next(out for src, out in mapping if src == link_col)
-                            pending_ids.difference_update(
-                                int(v)
-                                for v in chunk.column(out_name).to_pylist()
-                                if v is not None
-                            )
+                            pending_ids.mark(chunk.column(out_name))
                     if remaining is not None:
                         remaining -= chunk.num_rows
                     rel = tile_path.relative_to(catalog_root)

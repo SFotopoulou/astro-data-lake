@@ -1329,3 +1329,17 @@ def test_write_chunks_to_csv_streams_and_formats(tmp_path: Path) -> None:
     empty = tmp_path / "empty.csv"
     assert _write_chunks_to_csv(iter(()), empty) == 0
     assert empty.read_text() == ""
+
+
+def test_pending_ids_tracks_remaining_targets() -> None:
+    from data_lake.export.catalog_extract import _PendingIds
+
+    pending = _PendingIds(np.array([5, 1, 9, 5], dtype=np.int64))
+    assert len(pending) == 3 and pending
+    pending.mark(pa.chunked_array([[1, None, 42], [1]], type=pa.int64()))
+    assert len(pending) == 2
+    pending.mark(pa.array([9, 5, 9], type=pa.int32()))
+    assert len(pending) == 0 and not pending
+    pending.mark(pa.array([7], type=pa.int64()))
+    assert len(pending) == 0
+    assert not _PendingIds(np.array([], dtype=np.int64))
