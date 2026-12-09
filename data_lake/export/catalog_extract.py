@@ -466,6 +466,53 @@ def _prepare_source_id_filter(
     return ids, predicate, link_col
 
 
+@dataclass(frozen=True)
+class _SortedIdFilter:
+    """Membership filter on an integer link column against sorted unique IDs.
+
+    Used on the Arrow tile path instead of a DuckDB ``IN (SELECT …)`` semi-join,
+    which rebuilds a hash table over *all* target IDs for every tile.
+    """
+
+    column: str
+    ids: np.ndarray
+
+    def mask(self, values: "pa.Array | pa.ChunkedArray") -> np.ndarray:
+        arr = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+        n = len(arr)
+        if n == 0 or self.ids.size == 0:
+            return np.zeros(n, dtype=bool)
+        valid = arr.is_valid().to_numpy(zero_copy_only=False)
+        vals = pc.cast(pc.fill_null(arr, 0), pa.int64()).to_numpy(zero_copy_only=False)
+        pos = np.searchsorted(self.ids, vals)
+        np.minimum(pos, self.ids.size - 1, out=pos)
+        return (self.ids[pos] == vals) & valid
+
+
+def _sorted_id_filter(
+    tiles: Sequence[Path],
+    source_ids: np.ndarray | None,
+    link_col: str | None,
+) -> _SortedIdFilter | None:
+    """Return a :class:`_SortedIdFilter` when *link_col* is an integer column.
+
+    *source_ids* must already be sorted and unique (see
+    :func:`_prepare_source_id_filter`).  Returns ``None`` (caller keeps the
+    DuckDB predicate) for non-integer or missing link columns.
+    """
+    if source_ids is None or link_col is None or not tiles:
+        return None
+    schema = pq.read_schema(str(tiles[0]))
+    if link_col not in schema.names:
+        return None
+    col_type = schema.field(link_col).type
+    if pa.types.is_dictionary(col_type):
+        col_type = col_type.value_type
+    if not pa.types.is_integer(col_type):
+        return None
+    return _SortedIdFilter(link_col, np.asarray(source_ids, dtype=np.int64))
+
+
 def _target_ids_table(source_ids: "np.ndarray | pa.Table") -> pa.Table:
     if isinstance(source_ids, pa.Table):
         return source_ids
@@ -1356,8 +1403,25 @@ def _tile_extract_chunk(
     remaining_limit: int | None,
     duckdb_con,
     id_predicate: str | None = None,
+    id_filter: _SortedIdFilter | None = None,
 ) -> pa.Table:
     """Project and filter one lake tile (Arrow path, or DuckDB when WHERE/LIMIT)."""
+    if id_filter is not None and where_sql is None:
+        read_cols = list(src_cols)
+        if id_filter.column not in read_cols:
+            read_cols.append(id_filter.column)
+        raw = _read_catalog_tile(tile_path, read_cols)
+        raw = raw.filter(pa.array(id_filter.mask(raw.column(id_filter.column))))
+        chunk = _process_tile_chunk(
+            _canonicalize_column_types(raw),
+            mapping,
+            valid_sky_only=valid_sky_only,
+            ra_col=ra_col,
+            dec_col=dec_col,
+        )
+        if remaining_limit is not None:
+            chunk = chunk.slice(0, max(int(remaining_limit), 0))
+        return chunk
     if id_predicate is not None and duckdb_con is None:
         raise RuntimeError("target-list filter requires a DuckDB connection")
     if where_sql is not None or remaining_limit is not None or id_predicate is not None:
@@ -1398,6 +1462,7 @@ def _iter_lake_extract_chunks(
     source_ids: np.ndarray | None = None,
     id_predicate: str | None = None,
     link_col: str | None = None,
+    id_filter: _SortedIdFilter | None = None,
 ) -> Iterator[pa.Table]:
     """Yield projected catalog chunks one HEALPix tile at a time."""
     iterator: Iterable[Path] = tiles
@@ -1414,12 +1479,7 @@ def _iter_lake_extract_chunks(
     pending_ids: set[int] | None = None
     track_out: str | None = None
     work_mapping = list(mapping)
-    if (
-        source_ids is not None
-        and id_predicate is not None
-        and where_sql is None
-        and link_col is not None
-    ):
+    if source_ids is not None and where_sql is None and link_col is not None:
         pending_ids = {int(x) for x in np.asarray(source_ids, dtype=np.int64).tolist()}
         if not any(src == link_col for src, _ in work_mapping):
             track_out = "__extract_sid__"
@@ -1448,6 +1508,7 @@ def _iter_lake_extract_chunks(
                 remaining_limit=remaining,
                 duckdb_con=duckdb_con,
                 id_predicate=id_predicate,
+                id_filter=id_filter,
             )
             if chunk.num_rows > 0:
                 if pending_ids is not None and track_out is not None and track_out in chunk.column_names:
@@ -1630,6 +1691,7 @@ def _write_one_output_dir_tile(
     where_sql: str | None,
     id_predicate: str | None,
     connections: _PerThreadExtractDuckDB | None,
+    id_filter: _SortedIdFilter | None = None,
 ) -> tuple[int, Path | None]:
     """Project one tile into ``output_dir``; return ``(n_rows, out_path|None)``."""
     duckdb_con = None
@@ -1646,6 +1708,7 @@ def _write_one_output_dir_tile(
         remaining_limit=None,
         duckdb_con=duckdb_con,
         id_predicate=id_predicate,
+        id_filter=id_filter,
     )
     if chunk.num_rows == 0:
         return 0, None
@@ -1676,6 +1739,9 @@ def _stream_lake_tile_by_tile(
     id_predicate: str | None = None,
     link_col: str | None = None,
 ) -> ExtractResult:
+    id_filter = _sorted_id_filter(tiles, source_ids, link_col) if where_sql is None else None
+    if id_filter is not None:
+        id_predicate = None
     chunk_kwargs = dict(
         src_cols=src_cols,
         valid_sky_only=valid_sky_only,
@@ -1687,6 +1753,7 @@ def _stream_lake_tile_by_tile(
         source_ids=source_ids,
         id_predicate=id_predicate,
         link_col=link_col,
+        id_filter=id_filter,
     )
     chunk_iter = _iter_lake_extract_chunks(
         catalog_root,
@@ -1743,6 +1810,7 @@ def _stream_lake_tile_by_tile(
                                 where_sql=where_sql,
                                 id_predicate=id_predicate,
                                 connections=connections,
+                                id_filter=id_filter,
                             ))
                         if not pending:
                             break
@@ -1772,12 +1840,7 @@ def _stream_lake_tile_by_tile(
             duckdb_con = None
             remaining = row_limit
             pending_ids: set[int] | None = None
-            if (
-                source_ids is not None
-                and id_predicate is not None
-                and where_sql is None
-                and link_col is not None
-            ):
+            if source_ids is not None and where_sql is None and link_col is not None:
                 pending_ids = {
                     int(x) for x in np.asarray(source_ids, dtype=np.int64).tolist()
                 }
@@ -1800,6 +1863,7 @@ def _stream_lake_tile_by_tile(
                         remaining_limit=remaining,
                         duckdb_con=duckdb_con,
                         id_predicate=id_predicate,
+                        id_filter=id_filter,
                     )
                     if chunk.num_rows == 0:
                         continue

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **spPlate `--specobj-lookup-from-catalog`** (`dl-ingest-spectra`, `dl-ingest-spectra-from-list`, `dl-debug-specobj-lookup`) reads the catalog's plate, MJD, fiber and ID columns once per process into a sorted index, invalidated when `catalog_info.json` or `_metadata` changes. Before, it rescanned every catalog tile for each plate (about 10× faster at 2,000 tiles and 50 plates, same fiber maps).
 - **spPlate `--specobj-lookup` sidecar** no longer converts the whole survey column to a Python list for every plate.
 - **Batch `--update-catalog`** (`dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`, `dl-ingest-*-from-list --n-workers`) patches the catalog with the run's `--n-workers` and shows a progress bar; it was always serial and silent.
+- **`dl-extract-catalog --target-list` on the tile path** (`--output-dir`, `--engine tiles`, and `--limit` under `auto`) no longer builds a DuckDB semi-join hash table over all target IDs for every tile. Each tile is filtered on the Arrow path against the sorted unique IDs (`searchsorted`). Synthetic benchmark (1000 tiles, 2M IDs, 8 workers): 18.8 s → 2.5 s, identical rows. Non-integer link columns keep the DuckDB filter. `--output-dir` workers also reuse one DuckDB connection per thread for `--where` and queue at most `4 × workers` tiles.
 
 ### Changed
 

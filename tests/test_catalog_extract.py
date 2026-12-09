@@ -535,6 +535,30 @@ class TestExtractFromLake:
         assert len(written) == 1
         assert pq.read_table(written[0]).column("TARGETID").to_pylist() == [14]
 
+    def test_target_list_tiles_with_limit(self, tmp_path: Path) -> None:
+        lake = self._id_lake(tmp_path)
+        out = tmp_path / "limited.parquet"
+        result = extract_catalog(
+            output=out,
+            specs=["TARGETID"],
+            lake_root=lake,
+            survey="IDS",
+            engine="tiles",
+            source_ids=np.array([11, 12, 13, 14], dtype=np.int64),
+            row_limit=3,
+        )
+        assert result.n_rows == 3
+        assert pq.read_table(out).column("TARGETID").to_pylist() == [11, 12, 13]
+
+    def test_target_list_string_link_col_falls_back_to_duckdb(self, tmp_path: Path) -> None:
+        from data_lake.export.catalog_extract import _sorted_id_filter
+
+        tile = tmp_path / "Npix=1.parquet"
+        pq.write_table(pa.table({"NAME": pa.array(["a", "b"])}), tile)
+        assert _sorted_id_filter([tile], np.array([1], dtype=np.int64), "NAME") is None
+        assert _sorted_id_filter([tile], np.array([1], dtype=np.int64), "MISSING") is None
+        assert _sorted_id_filter([tile], None, "NAME") is None
+
     def test_target_list_empty_writes_no_rows(self, tmp_path: Path) -> None:
         lake = self._id_lake(tmp_path)
         out = tmp_path / "empty.parquet"
@@ -730,7 +754,11 @@ class TestExtractFromLake:
             engine="tiles",
             **kw,
         )
-        assert 1 <= len(opened) <= 3
+        if mode == "ids":
+            # Target lists filter on the Arrow path (sorted-ID searchsorted).
+            assert opened == []
+        else:
+            assert 1 <= len(opened) <= 3
         got = sorted(
             v for p in out_dir.rglob("Npix=*.parquet")
             for v in pq.read_table(p).column("_source_id").to_pylist()
@@ -1184,3 +1212,37 @@ class TestFilterValidSky:
         tbl = pa.table({"x": [1]})
         with pytest.raises(ValueError, match="RA/Dec"):
             filter_valid_sky_rows(tbl)
+
+
+class TestSortedIdFilter:
+    @staticmethod
+    def _filter(ids):
+        from data_lake.export.catalog_extract import _SortedIdFilter
+
+        return _SortedIdFilter("_source_id", np.unique(np.asarray(ids, dtype=np.int64)))
+
+    def test_matches_members_only(self) -> None:
+        f = self._filter([5, -3, 2**62])
+        values = pa.array([-3, 0, 5, 7, 2**62, 2**63 - 1], type=pa.int64())
+        assert f.mask(values).tolist() == [True, False, True, False, True, False]
+
+    def test_nulls_never_match(self) -> None:
+        f = self._filter([0, 4])
+        values = pa.array([0, None, 4, None], type=pa.int64())
+        assert f.mask(values).tolist() == [True, False, True, False]
+
+    def test_empty_ids_and_empty_values(self) -> None:
+        assert self._filter([]).mask(pa.array([1, 2], type=pa.int64())).tolist() == [False, False]
+        assert self._filter([1]).mask(pa.array([], type=pa.int64())).tolist() == []
+
+    def test_chunked_and_narrow_int(self) -> None:
+        f = self._filter([1, 3])
+        values = pa.chunked_array([pa.array([1, 2], type=pa.int32()), pa.array([3], type=pa.int32())])
+        assert f.mask(values).tolist() == [True, False, True]
+
+    def test_agrees_with_numpy_isin(self) -> None:
+        rng = np.random.default_rng(0)
+        ids = rng.integers(-(2**62), 2**62, size=5_000, dtype=np.int64)
+        values = np.concatenate([rng.choice(ids, 3_000), rng.integers(-(2**62), 2**62, 3_000)])
+        got = self._filter(ids).mask(pa.array(values))
+        assert np.array_equal(got, np.isin(values, ids))
