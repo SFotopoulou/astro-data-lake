@@ -6,6 +6,21 @@ Each survey lives in its own directory under `catalogs/`, `spectra/`, or `cutout
 
 > **New here?** Start with the zero-data smoke test below, then follow the [Day-1 quickstart](docs/quickstart.md) to initialise your own lake, ingest a catalog, and run your first query.
 
+## Install
+
+```bash
+pip install "astro-data-lake[fitsio]"          # from PyPI (recommended)
+pip install "astro-data-lake[fitsio,mcp]"      # + MCP servers for AI agents
+```
+
+Or with [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uv pip install "astro-data-lake[fitsio]"
+```
+
+For development or running from source, see [docs/quickstart.md](docs/quickstart.md).
+
 ## Quick start (zero data required)
 
 ```bash

@@ -6,6 +6,25 @@ This guide takes you from a fresh clone to a working lake with your first catalo
 
 ## Step 1 — Install
 
+### From PyPI (recommended)
+
+The package is published as [`astro-data-lake`](https://pypi.org/project/astro-data-lake/) on PyPI.
+
+```bash
+pip install astro-data-lake                      # core only
+pip install "astro-data-lake[fitsio]"            # + fast FITS reading (recommended)
+pip install "astro-data-lake[fitsio,mcp]"        # + MCP servers for AI agents
+pip install "astro-data-lake[dev,fitsio]"        # + tests, Jupyter, matplotlib, ...
+```
+
+Or with [`uv`](https://docs.astral.sh/uv/) (faster, reproducible):
+
+```bash
+uv pip install "astro-data-lake[fitsio]"
+```
+
+### From source (development / edge)
+
 Use [`uv`](https://docs.astral.sh/uv/) for all Python environments.
 
 ```bash
