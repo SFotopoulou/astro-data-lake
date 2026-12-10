@@ -353,6 +353,21 @@ dl-repair-catalog-metadata /lake --survey 2DFGRS_DR3 \
   --rebuild-link-id SPFILE,FIBRE --allow-incomplete-link-id
 ```
 
+**Deduplication and re-run behaviour for unlinked rows.**
+Rows with a null `_source_id` are called *unlinked*.  They are never treated as
+duplicates of each other — every unlinked row is kept regardless of `--on-duplicate-id`
+mode.  At the end of a map-reduce reduce run, the ingest logs one warning that tells you
+how many unlinked rows were written across all tiles; zero means none were present.
+
+Because unlinked rows have no stable key, an append re-run (`--tile-mode append`) will
+add a fresh copy of each unlinked row every time it runs.  If you need to re-ingest a
+survey that contains unlinked rows, use `--tile-mode overwrite` to replace each tile from
+scratch instead of appending to it:
+
+```bash
+dl-ingest-from-shard --phase reduce --tile-mode overwrite ...
+```
+
 ### Changing the link column after ingest
 
 To recompute `_source_id` from a different column without re-reading the FITS (catalog

@@ -388,10 +388,30 @@ class TestReduceDedup:
         want = _dedup_table_python(t, sids.combine_chunks(), mode)
         assert got.column("row").to_pylist() == want.column("row").to_pylist()
 
-    def test_error_on_repeated_null(self):
+    # --- null / unlinked-row behaviour ---
+
+    @pytest.mark.parametrize("mode", ["skip", "last", "error"])
+    def test_all_null_rows_kept(self, mode):
+        """Every null _source_id row is kept regardless of dedup mode."""
+        sids = pa.array([1, None, None, 2, None], type=pa.int64())
+        t = pa.table({LAKE_JOIN_ID_COLUMN: sids, "row": pa.array([0, 1, 2, 3, 4])})
+        out = _dedup_table(t, mode)
+        # 2 unique non-null IDs + 3 null rows
+        assert len(out) == 5
+        assert out.column(LAKE_JOIN_ID_COLUMN).null_count == 3
+        assert out.column("row").to_pylist() == [0, 1, 2, 3, 4]
+
+    def test_error_raises_only_on_duplicate_non_null(self):
+        """error mode must NOT raise on repeated nulls, only on repeated non-null IDs."""
+        # repeated nulls → no error
         t = pa.table({LAKE_JOIN_ID_COLUMN: pa.array([1, None, None], type=pa.int64())})
-        with pytest.raises(ValueError, match="Duplicate _source_id None"):
-            _dedup_table(t, "error")
+        out = _dedup_table(t, "error")
+        assert len(out) == 3
+
+        # duplicate non-null ID → error
+        t2 = pa.table({LAKE_JOIN_ID_COLUMN: pa.array([1, 1, None], type=pa.int64())})
+        with pytest.raises(ValueError, match="Duplicate _source_id"):
+            _dedup_table(t2, "error")
 
     def test_reduce_dedup_skip(self, catalog_fits_files, shard_root, lake_root, tmp_path):
         """Duplicate part file (simulated by copying) is deduped during reduce."""
@@ -412,6 +432,107 @@ class TestReduceDedup:
         )
         n_input = sum(len(_make_catalog_table(*b)) for b in _RA_BANDS)
         assert n_output == n_input
+
+
+# ---------------------------------------------------------------------------
+# Test: unlinked (null _source_id) rows in reduce
+# ---------------------------------------------------------------------------
+
+
+class TestReduceUnlinkedRows:
+    """End-to-end reduce tests for null-_source_id rows ingested with --allow-incomplete-link-id."""
+
+    def _make_shard_tree(self, shard_root: Path, npix: int, healpix_order: int = _NORDER) -> Path:
+        """Write a minimal shard tree with two part files, one of which has null IDs."""
+        import json
+
+        survey_dir = shard_root / _SURVEY
+        # shard_info.json
+        info_path = survey_dir / "shard_info.json"
+        info_path.parent.mkdir(parents=True, exist_ok=True)
+        info_path.write_text(json.dumps({
+            "healpix_order": healpix_order,
+            "ra_column": _RA_COL,
+            "dec_column": _DEC_COL,
+            "link_id_col": _LINK_ID_COL,
+            "allow_incomplete_link_id": True,
+        }))
+
+        # Part file A: 2 rows with valid IDs
+        npix_dir = survey_dir / f"Norder={healpix_order}" / f"Npix={npix}"
+        npix_dir.mkdir(parents=True, exist_ok=True)
+        part_a = npix_dir / "part-000.parquet"
+        pq.write_table(
+            pa.table({
+                LAKE_JOIN_ID_COLUMN: pa.array([10, 20], type=pa.int64()),
+                _RA_COL: pa.array([10.0, 20.0]),
+                _DEC_COL: pa.array([1.0, 2.0]),
+            }),
+            str(part_a),
+        )
+        # Part file B: 3 rows, 2 with null IDs (unlinked)
+        part_b = npix_dir / "part-001.parquet"
+        pq.write_table(
+            pa.table({
+                LAKE_JOIN_ID_COLUMN: pa.array([30, None, None], type=pa.int64()),
+                _RA_COL: pa.array([30.0, 40.0, 50.0]),
+                _DEC_COL: pa.array([3.0, 4.0, 5.0]),
+            }),
+            str(part_b),
+        )
+        return survey_dir
+
+    def test_all_rows_written_including_nulls(self, tmp_path):
+        """Null-ID rows must all appear in the output tile."""
+        shard_root = tmp_path / "shards"
+        lake_root = tmp_path / "lake"
+        npix = 42
+        self._make_shard_tree(shard_root, npix)
+        catalog_root = lake_root / "catalogs" / _SURVEY
+        result = run_reduce_phase(
+            shard_root=shard_root,
+            survey=_SURVEY,
+            catalog_root=catalog_root,
+            healpix_order=_NORDER,
+            on_duplicate_id="skip",
+            n_workers=1,
+            ra_col=_RA_COL,
+            dec_col=_DEC_COL,
+        )
+        tile_files = list(catalog_root.rglob("Npix=*.parquet"))
+        assert len(tile_files) == 1
+        tile = _read_tile(tile_files[0])
+        assert tile.num_rows == 5  # 3 valid + 2 null
+        assert tile.column(LAKE_JOIN_ID_COLUMN).null_count == 2
+        # summary carries n_unlinked_rows
+        assert result["n_unlinked_rows"] == 2
+
+    def test_reduce_emits_warning_for_unlinked_rows(self, tmp_path, caplog):
+        """run_reduce_phase must emit exactly one warning mentioning the null count."""
+        import logging
+
+        shard_root = tmp_path / "shards"
+        lake_root = tmp_path / "lake"
+        npix = 42
+        self._make_shard_tree(shard_root, npix)
+        catalog_root = lake_root / "catalogs" / _SURVEY
+        with caplog.at_level(logging.WARNING, logger="data_lake.ingest.catalog_shard_ingest"):
+            run_reduce_phase(
+                shard_root=shard_root,
+                survey=_SURVEY,
+                catalog_root=catalog_root,
+                healpix_order=_NORDER,
+                on_duplicate_id="skip",
+                n_workers=1,
+                ra_col=_RA_COL,
+                dec_col=_DEC_COL,
+            )
+        unlinked_warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and "unlinked" in r.getMessage()
+        ]
+        assert len(unlinked_warnings) == 1
+        assert "2" in unlinked_warnings[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

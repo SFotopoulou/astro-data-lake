@@ -703,8 +703,11 @@ def _dedup_table(
 ) -> pa.Table:
     """Remove duplicate ``_source_id`` rows according to *on_duplicate_id* policy.
 
-    ``skip`` keeps the first occurrence, ``last`` the last one, ``error`` raises.
-    Nulls count as one key.  Surviving rows keep their input order.
+    ``skip`` keeps the first occurrence of each non-null ID, ``last`` the last,
+    ``error`` raises on duplicate non-null IDs.  Rows whose ``_source_id`` is null
+    (unlinked, ingested with ``--allow-incomplete-link-id``) are **never** treated
+    as duplicates: every such row is kept regardless of mode.  Surviving rows
+    keep their input order.
     """
     if "_source_id" not in table.schema.names or table.num_rows == 0:
         return table
@@ -723,21 +726,21 @@ def _dedup_table(
 
     if on_duplicate_id == "error":
         uniq, counts = np.unique(values[valid_rows], return_counts=True)
-        if null_rows.size > 1 or (counts > 1).any():
-            sid = None if null_rows.size > 1 else uniq[counts > 1][0].item()
+        if (counts > 1).any():
+            sid = uniq[counts > 1][0].item()
             raise ValueError(
                 f"Duplicate _source_id {sid!r} found in reduce for this Npix tile. "
                 "Use --on-duplicate-id skip or last to resolve."
             )
+        # Null rows are always kept; no duplicate check for them.
         return table
 
     if on_duplicate_id == "last":
         valid_rows = valid_rows[::-1]
-        null_rows = null_rows[::-1]
     _, first = np.unique(values[valid_rows], return_index=True)
-    keep = valid_rows[first]
-    if null_rows.size:
-        keep = np.append(keep, null_rows[0])
+    keep_valid = valid_rows[first]
+    # Always keep all null rows, appended after the deduped valid rows.
+    keep = np.concatenate([keep_valid, null_rows])
     if keep.size == n:
         return table
     keep.sort()
@@ -749,11 +752,16 @@ def _dedup_table_python(
     sid_col: pa.Array,
     on_duplicate_id: DuplicateIdMode,
 ) -> pa.Table:
-    """Row-loop fallback for non-integer ``_source_id`` columns."""
+    """Row-loop fallback for non-integer ``_source_id`` columns.
+
+    Null IDs are never treated as duplicates; every null row is kept.
+    """
     sids = sid_col.to_pylist()
     if on_duplicate_id == "error":
         seen_set: set[object] = set()
         for sid in sids:
+            if sid is None:
+                continue  # unlinked rows are always kept, never an error
             if sid in seen_set:
                 raise ValueError(
                     f"Duplicate _source_id {sid!r} found in reduce for this Npix tile. "
@@ -763,12 +771,17 @@ def _dedup_table_python(
         return table
     order = range(len(sids) - 1, -1, -1) if on_duplicate_id == "last" else range(len(sids))
     seen: set[object] = set()
-    keep: list[int] = []
+    keep_valid: list[int] = []
+    null_rows: list[int] = []
     for i in order:
-        if sids[i] not in seen:
+        if sids[i] is None:
+            null_rows.append(i)  # collect separately; added back unconditionally
+        elif sids[i] not in seen:
             seen.add(sids[i])
-            keep.append(i)
-    keep.sort()
+            keep_valid.append(i)
+    keep = sorted(keep_valid + null_rows)
+    if len(keep) == len(sids):
+        return table
     return table.take(pa.array(keep, type=pa.int64()))
 
 
@@ -781,21 +794,23 @@ def _reduce_one_npix(
     staging_dir: Path | None = None,
     tile_mode: TileMode = "append",
     parquet_options: CatalogParquetOptions | None = None,
-) -> tuple[int, int, str]:
+) -> tuple[int, int, str, int]:
     """Concatenate all part files for one Npix and write the final lake tile.
 
     An existing lake tile is handled per *tile_mode*: ``append`` merges it
     with the shard rows (existing rows win on ``--on-duplicate-id skip``),
     ``skip`` leaves it untouched, ``overwrite`` replaces it.
 
-    Returns ``(npix, n_rows, action)`` with action one of ``written``,
-    ``merged``, ``unchanged``, ``skipped``.
+    Returns ``(npix, n_rows, action, n_unlinked)`` where *n_unlinked* is the
+    count of null ``_source_id`` rows in the written tile.  Action is one of
+    ``written``, ``merged``, ``unchanged``, ``skipped``; *n_unlinked* is 0
+    for ``skipped`` and ``unchanged``.
     """
     hp_dir = healpix_dir(healpix_order, npix)
     out_path = catalog_root / hp_dir / f"Npix={npix}.parquet"
     exists = out_path.exists()
     if exists and tile_mode == "skip":
-        return npix, 0, "skipped"
+        return npix, 0, "skipped", 0
 
     bad_parts: list[str] = []
     for p in part_paths:
@@ -832,7 +847,7 @@ def _reduce_one_npix(
             )
             del existing
             if combined.num_rows == n_before and on_duplicate_id != "last":
-                return npix, n_before, "unchanged"
+                return npix, n_before, "unchanged", 0
             action = "merged"
         else:
             log.warning(
@@ -840,6 +855,11 @@ def _reduce_one_npix(
                 out_path,
             )
 
+    n_unlinked = (
+        combined.column("_source_id").null_count
+        if "_source_id" in combined.schema.names
+        else 0
+    )
     _write_tile_staged(
         combined,
         out_path,
@@ -848,7 +868,7 @@ def _reduce_one_npix(
         staging_dir,
         estimated_bytes=estimated,
     )
-    return npix, len(combined), action
+    return npix, len(combined), action, n_unlinked
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +939,7 @@ def run_reduce_phase(
     t0 = time.monotonic()
     actions: Counter[str] = Counter()
     n_err = 0
+    total_unlinked = 0
     npix_groups = list(_iter_shard_parts(shard_root, survey, healpix_order))
 
     def _summary(finalized: bool) -> dict[str, Any]:
@@ -926,6 +947,7 @@ def run_reduce_phase(
             "n_tiles": len(npix_groups),
             "n_tiles_failed": n_err,
             "actions": dict(actions),
+            "n_unlinked_rows": total_unlinked,
             "finalized": finalized,
             "elapsed_s": time.monotonic() - t0,
         }
@@ -962,8 +984,9 @@ def run_reduce_phase(
             if exc is not None:
                 _on_failure(npix, parts, exc)
             else:
-                _, n_rows, action = res
+                _, n_rows, action, n_unlinked = res
                 actions[action] += 1
+                total_unlinked += n_unlinked
                 log.debug("Npix=%d %s (%d rows, %d parts)", npix, action, n_rows, len(parts))
             if pbar is not None:
                 pbar.update(1)
@@ -971,6 +994,15 @@ def run_reduce_phase(
         tasks.close()
         if pbar is not None:
             pbar.close()
+
+    if total_unlinked:
+        log.warning(
+            "%d row(s) with null _source_id (unlinked) written to tiles. "
+            "These rows were ingested with --allow-incomplete-link-id and have no "
+            "spectral/cutout link. Re-running in append mode will duplicate them; "
+            "use --tile-mode overwrite if you need to re-ingest.",
+            total_unlinked,
+        )
 
     log.info(
         "Reduce concat done in %.1f s: %s, %d errors.",

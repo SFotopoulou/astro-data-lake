@@ -310,6 +310,14 @@ batch does not create duplicate rows. Use `append` only when you intentionally w
 duplicate Zarr rows. Catalog append uses `--on-duplicate-id skip` (the default) together
 with `--tile-mode append`.
 
+> **Unlinked rows and re-runs.**  Rows ingested with `--allow-incomplete-link-id` have a
+> null `_source_id` and are called *unlinked*.  They are never deduplicated — every such
+> row is kept in every mode.  At the end of a reduce run, the ingest prints one warning
+> that counts how many unlinked rows were written across all tiles.  Because unlinked rows
+> carry no stable key, an append re-run adds a fresh copy of each row every time.  If you
+> must re-run reduce over a survey that contains unlinked rows, use
+> `--tile-mode overwrite` to replace tiles from scratch rather than appending.
+
 | Command | Flag | Values | Notes |
 |---------|------|--------|--------|
 | `dl-ingest-catalog` | `--tile-mode` | `skip`, `overwrite`, `append` | Default `skip` (existing tile left untouched); `overwrite` replaces it; `append` merges rows |

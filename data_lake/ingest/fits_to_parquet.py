@@ -39,6 +39,9 @@ from data_lake.knobs import ZSTD_COMPACT, ZSTD_INGEST
 
 log = logging.getLogger(__name__)
 
+# One-time sentinel: warn only once per process about unlinked-row re-run risk.
+_UNLINKED_RERUN_WARNED: bool = False
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -2569,7 +2572,14 @@ def _merge_tile_tables(
     sid_col: str | None,
     on_duplicate_id: DuplicateIdMode,
 ) -> pa.Table:
-    """Concatenate tile tables, optionally deduplicating on an object-ID column."""
+    """Concatenate tile tables, optionally deduplicating on an object-ID column.
+
+    Rows with a null *sid_col* (unlinked, ingested with
+    ``--allow-incomplete-link-id``) are never matched against existing rows and
+    are always appended.  When both *existing* and *incoming* contain such rows a
+    one-time warning is emitted, because repeated append runs will accumulate
+    duplicate null-ID rows.  Use ``--tile-mode overwrite`` to avoid this.
+    """
     existing = normalize_catalog_table_types(existing)
     incoming = normalize_catalog_table_types(incoming)
     target = _unified_append_schema(existing.schema, incoming.schema)
@@ -2587,6 +2597,21 @@ def _merge_tile_tables(
         )
     if sid_col is None:
         return pa.concat_tables([existing, incoming])
+
+    # Warn once if both sides carry unlinked (null-ID) rows: re-runs accumulate them.
+    global _UNLINKED_RERUN_WARNED
+    if not _UNLINKED_RERUN_WARNED and sid_col in existing.schema.names and sid_col in incoming.schema.names:
+        ex_null = existing.column(sid_col).null_count
+        inc_null = incoming.column(sid_col).null_count
+        if ex_null > 0 and inc_null > 0:
+            _UNLINKED_RERUN_WARNED = True
+            log.warning(
+                "Both the existing tile and the incoming rows contain null %s "
+                "(unlinked) entries (%d existing, %d incoming). "
+                "Repeated append runs will accumulate duplicate unlinked rows. "
+                "Use --tile-mode overwrite to replace rather than append.",
+                sid_col, ex_null, inc_null,
+            )
 
     fast = _merge_int_id_tables(existing, incoming, sid_col=sid_col, on_duplicate_id=on_duplicate_id)
     if fast is not None:
