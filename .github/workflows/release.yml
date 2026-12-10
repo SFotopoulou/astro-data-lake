@@ -1,0 +1,97 @@
+name: Release
+
+# Triggered by a version tag, e.g. `git tag v0.11.0 && git push origin v0.11.0`
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: write   # create GitHub Release + upload assets
+  id-token: write   # PyPI Trusted Publishing (OIDC); remove if using PYPI_TOKEN instead
+
+jobs:
+  # ── 1. Gate: run the full test suite before releasing ──────────────────────
+  test:
+    name: Tests (Ubuntu, Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Check lockfile is up to date
+        run: uv lock --check
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --extra fitsio
+      - name: Run tests
+        run: uv run pytest -q
+
+  # ── 2. Build, publish, and create GitHub Release ───────────────────────────
+  release:
+    name: Build & Release
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/astro-data-lake/
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      # Strip the leading 'v' → "0.11.0"
+      - name: Derive version
+        id: version
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      # Extract the matching section from CHANGELOG.md:
+      #   ## [0.11.0] - …        ← start (excluded from output)
+      #   … body …
+      #   ## [0.10.x] - …        ← stop  (excluded from output)
+      - name: Extract changelog section
+        id: changelog
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          BODY=$(awk \
+            '/^## \['"$VERSION"'\]/{found=1; next} found && /^## \[/{exit} found{print}' \
+            CHANGELOG.md)
+          # Store multi-line output safely
+          {
+            echo "body<<EOF"
+            echo "$BODY"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Check package metadata
+        run: uvx twine check dist/*
+
+      # PyPI Trusted Publishing (recommended, no token needed).
+      # To activate: go to pypi.org → your project → Publishing → Add a publisher
+      # and set  owner=<your-gh-org-or-user>  repo=data_lake  workflow=release.yml
+      #
+      # Fallback: delete the id-token permission above and uncomment the password line:
+      #   password: ${{ secrets.PYPI_TOKEN }}
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        # with:
+        #   password: ${{ secrets.PYPI_TOKEN }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "v${{ steps.version.outputs.value }}"
+          body: ${{ steps.changelog.outputs.body }}
+          files: dist/*
+          draft: false
+          prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
