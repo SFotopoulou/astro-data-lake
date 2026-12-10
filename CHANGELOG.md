@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-10
+
 ### Removed
 
 - **`--update-catalog` / `--no-update-catalog`** on every spectrum and cutout ingest command (`dl-ingest-spectra`, `dl-ingest-cutouts`, `dl-ingest-spectra-from-list`, `dl-ingest-cutouts-from-list`, `dl-ingest-spectra-batch-desi-coadds`, `dl-ingest-spectra-batch-spplate`). Ingest no longer modifies the catalog: run `dl-rebuild-catalog-indices --survey <S> --kind spectrum|cutout --n-workers N` once after all ingest jobs. The on-by-default patch re-read and rewrote catalog tiles and `_metadata` in every batch and competed with ingest I/O. Passing either flag now fails with a usage error that names the rebuild command; ingest prints that command at the end when the survey has a catalog. Sequential file-list ingest also no longer accumulates a per-source index map in memory. Ingest-advisor recommendations (`recommend_ingest`, MCP lake server) drop the flag and add a `rebuild-indices` Slurm script; the bundled Slurm scripts drop it too.
